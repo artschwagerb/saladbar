@@ -210,6 +210,11 @@
                         <span><i class="fa-solid fa-pause me-1"></i>{{ worker.reserved_tasks }} reserved</span>
                         {% if worker.concurrency %}<span><i class="fa-solid fa-cubes me-1"></i>{{ worker.concurrency }} slots</span>{% endif %}
                     </div>
+                    {% if worker.queues %}
+                    <div class="text-muted mb-1" style="font-size: 0.72rem;" title="Queues this worker is consuming">
+                        <i class="fa-solid fa-inbox me-1"></i>consuming: {{ worker.queues|join:", " }}
+                    </div>
+                    {% endif %}
                     {% if worker.concurrency %}
                     <div class="d-flex align-items-center gap-2">
                         <span style="font-size: 0.7rem; color: #64748b; min-width: 42px;">{{ worker.utilization }}%</span>
@@ -237,25 +242,26 @@
                                 <th>Queue</th>
                                 <th class="text-end" title="Current messages waiting in Redis">Queued</th>
                                 <th class="text-end" title="Active or reserved tasks currently assigned on workers">In-flight</th>
-                                <th class="text-end">Completed</th>
+                                <th class="text-end" title="Execution results in the selected range, including failures and retries">Executions</th>
                                 <th class="text-end">Success</th>
                                 <th class="text-end">Avg</th>
                             </tr></thead>
                             <tbody>
                                 {% for q in live_queues %}
-                                <tr>
+                                <tr{% if q.idle_backlog %} style="background: #fffbeb;"{% endif %}>
                                     <td><span class="fw-semibold" style="font-size: 0.82rem;">{{ q.name }}</span></td>
                                     <td class="text-end">
                                         {% if q.depth > 100 %}<span class="badge bg-danger">{{ q.depth }}</span>
                                         {% elif q.depth > 20 %}<span class="badge bg-warning text-dark">{{ q.depth }}</span>
                                         {% else %}{{ q.depth }}{% endif %}
+                                        {% if q.idle_backlog %}<span class="badge bg-danger ms-1" style="font-size: 0.6rem;">no consumer active</span>{% endif %}
                                     </td>
                                     <td class="text-end">{{ q.active_count }}</td>
                                     <td class="text-end">
                                         {{ q.total }}{% if q.failures > 0 %}<span class="text-danger ms-1">({{ q.failures }} fail)</span>{% endif %}
                                     </td>
                                     <td class="text-end">{{ q.success_rate }}%</td>
-                                    <td class="text-end">{{ q.avg_runtime }}s</td>
+                                    <td class="text-end">{{ q.avg_runtime_display }}</td>
                                 </tr>
                                 {% empty %}
                                 <tr><td colspan="6" class="text-center text-muted py-3" style="font-size: 0.82rem;">No queue activity in this window.</td></tr>
@@ -414,6 +420,8 @@
                                 <span class="badge bg-danger" style="font-size: 0.68rem;">missed</span>
                                 {% elif t.schedule_status == "stale" %}
                                 <span class="badge bg-danger" style="font-size: 0.68rem;">stale</span>
+                                {% elif t.schedule_status == "never_run" and t.runs > 0 %}
+                                <span class="badge bg-warning text-dark" style="font-size: 0.68rem;">no Beat run</span>
                                 {% elif t.schedule_status == "never_run" %}
                                 <span class="badge bg-warning text-dark" style="font-size: 0.68rem;">never run</span>
                                 {% elif not t.periodic_pk %}
@@ -422,7 +430,11 @@
                                 <span class="text-muted">—</span>
                                 {% endif %}
                                 {% if t.next_due %}
-                                <div class="text-muted" style="font-size: 0.68rem; white-space: nowrap;">next {{ t.next_due|date:"M d H:i" }}</div>
+                                    {% if t.next_due_overdue %}
+                                    <div class="text-danger" style="font-size: 0.68rem; white-space: nowrap;">due {{ t.next_due|timesince }} ago</div>
+                                    {% else %}
+                                    <div class="text-muted" style="font-size: 0.68rem; white-space: nowrap;">next {{ t.next_due|date:"M d H:i" }}</div>
+                                    {% endif %}
                                 {% endif %}
                             </td>
                             <td class="text-end">{{ t.runs }}</td>
@@ -438,7 +450,7 @@
                                 <div class="text-muted" style="font-size: 0.68rem;">{{ t.retry_rate }}%</div>
                                 {% else %}<span class="text-muted">0</span>{% endif %}
                             </td>
-                            <td class="text-end">{% if t.avg_runtime is not None %}{{ t.avg_runtime }}s{% else %}—{% endif %}</td>
+                            <td class="text-end">{{ t.avg_runtime_display }}</td>
                             <td class="text-center">
                                 {% if t.trend == "improving" %}
                                 <i class="fa-solid fa-arrow-down text-success" data-bs-toggle="tooltip" title="Failure rate improving vs prior period"></i>
@@ -479,7 +491,10 @@
                     <tbody>
                         {% for eg in error_groups %}
                         <tr>
-                            <td><span style="font-weight: 600; font-size: 0.8rem; color: #1e293b; font-family: monospace; word-break: break-all;">{{ eg.exception }}</span></td>
+                            <td>
+                                <span style="font-weight: 600; font-size: 0.8rem; color: #1e293b; font-family: monospace; word-break: break-all;">{{ eg.exception }}</span>
+                                {% if eg.message %}<div class="text-muted" style="font-size: 0.72rem; word-break: break-word;">{{ eg.message|truncatechars:140 }}</div>{% endif %}
+                            </td>
                             <td class="text-end"><span class="fw-bold">{{ eg.count }}</span></td>
                             <td class="text-end">{{ eg.affected_tasks }}</td>
                             <td>{% if eg.latest_id %}<a href="{% url 'saladbar:result-detail' eg.latest_id %}" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size: 0.72rem;"><i class="fa-solid fa-eye"></i></a>{% endif %}</td>
@@ -501,7 +516,13 @@
                     <tbody>
                         {% for f in recent_failures %}
                         <tr>
-                            <td><a href="{% url 'saladbar:task-detail-by-name' f.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ f.task_name|truncatechars:60 }}</span></a></td>
+                            <td>
+                                {% if f.task_name %}
+                                <a href="{% url 'saladbar:task-detail-by-name' f.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ f.task_name|truncatechars:60 }}</span></a>
+                                {% else %}
+                                <span class="task-name-short" style="color: #64748b;">{{ f.display_task_name|truncatechars:60 }}</span>
+                                {% endif %}
+                            </td>
                             <td style="white-space: nowrap; font-size: 0.78rem; color: #64748b;">{{ f.date_done|timesince }} ago</td>
                             <td><span class="error-text" title="{{ f.result|truncatechars:300 }}">{{ f.result|truncatechars:200 }}</span></td>
                             <td><a href="{% url 'saladbar:result-detail' f.id %}" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size: 0.72rem;"><i class="fa-solid fa-eye"></i></a></td>

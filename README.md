@@ -100,7 +100,7 @@ Assign these to users or groups via the Django admin.
 - Shared time-range selector (`1h` / `6h` / `24h` / `7d`) and task-name filter across stats, charts, task table, and failures
 - Needs Attention strip for stale/missed schedules, failures, retries, broker backlog, and long-running tasks
 - KPI cards with prior-period deltas and drill-down links to filtered logs
-- Live Operations combining worker status/pool utilization, per-queue depth/in-flight/completed stats, and currently running tasks with live elapsed time, average runtime comparison, and long-running detection
+- Live Operations combining worker status/pool utilization/consumed queues, per-queue depth/in-flight/execution stats with idle-backlog warnings, and currently running tasks with live elapsed time, average runtime comparison, and long-running detection
 - Single task-flow chart with success/failure/retry bars and created-task trend; partial current bucket is labeled
 - Consolidated Task Performance & Health table with queue, schedule health, next due, runs, failures, retries, avg runtime, trend, and last failure
 - Error grouping by exception type with recent failures scoped to the selected range

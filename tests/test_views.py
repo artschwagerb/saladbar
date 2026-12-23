@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -669,6 +670,71 @@ class DashboardScopeAndOperationsTests(TestCase):
         titles = [item["title"] for item in response.context["attention_items"]]
         self.assertIn("1 failure in last 24 hours", titles)
         self.assertContains(response, 'href="#failures"')
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_json_failure_payload_is_parsed_and_names_fallback(self, mock_infra):
+        import json
+        result = json.dumps({
+            "exc_type": "NotRegistered",
+            "exc_message": ["notifications.tasks.alert_on_failed_run"],
+        })
+        TaskResult.objects.create(
+            task_id="json-fail", task_name=None, status="FAILURE", result=result,
+        )
+        response = self.client.get("/saladbar/")
+        groups = response.context["error_groups"]
+        self.assertEqual(groups[0]["exception"], "NotRegistered")
+        self.assertIn("notifications.tasks.alert_on_failed_run", groups[0]["message"])
+        failure = response.context["recent_failures"][0]
+        self.assertEqual(failure["display_task_name"], "notifications.tasks.alert_on_failed_run")
+        self.assertNotContains(response, "/saladbar/tasks/None/")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_stale_schedule_is_not_double_counted_as_missed(self, mock_infra):
+        task = PeriodicTask.objects.create(
+            name="Overdue", task="app.overdue",
+            interval=IntervalSchedule.objects.create(every=5, period="minutes"),
+            last_run_at=timezone.now() - timedelta(hours=1),
+        )
+        TaskResult.objects.create(task_id="overdue-run", task_name=task.task, status="SUCCESS")
+        response = self.client.get("/saladbar/")
+        titles = [item["title"] for item in response.context["attention_items"]]
+        schedule_titles = [t for t in titles if "periodic task" in t]
+        self.assertEqual(schedule_titles, ["1 periodic task stale"])
+        row = next(r for r in response.context["task_rows"] if r["task_name"] == task.task)
+        self.assertTrue(row["next_due_overdue"])
+        self.assertContains(response, "due ")
+
+    @patch("saladbar.views._get_infra_cached")
+    def test_idle_backlog_queue_is_flagged(self, mock_infra):
+        mock_infra.return_value = (
+            [],
+            {"connected": True, "queue_lengths": {"celery": 1628}, "total_queued": 1628,
+             "version": "7", "used_memory_human": "1M", "ops_per_sec": 1,
+             "connected_clients": 2, "uptime_days": 1},
+        )
+        response = self.client.get("/saladbar/")
+        queue = response.context["live_queues"][0]
+        self.assertTrue(queue["idle_backlog"])
+        self.assertContains(response, "no consumer active")
+        self.assertContains(response, "no in-flight tasks on celery")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_aligned_flow_buckets_have_unique_labels(self, mock_infra):
+        start = response_start = None
+        from saladbar.views import _range_start, DASHBOARD_RANGES
+        now = timezone.now()
+        start = _range_start(now, DASHBOARD_RANGES["24h"])
+        first = TaskResult.objects.create(task_id="first", task_name="app.job", status="SUCCESS")
+        TaskResult.objects.filter(pk=first.pk).update(
+            date_done=start + timedelta(minutes=1), date_created=start,
+        )
+        TaskResult.objects.create(task_id="last", task_name="app.job", status="SUCCESS")
+        response = self.client.get("/saladbar/", {"range": "24h"})
+        labels = json.loads(response.context["flow_labels"])
+        self.assertGreaterEqual(len(labels), 2)
+        self.assertEqual(len(labels), len(set(labels)))
+        self.assertNotEqual(labels[0], labels[-1])
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_schedule_timeline_lives_on_periodic_tasks_page(self, mock_infra):
