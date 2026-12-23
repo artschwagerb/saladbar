@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Align task-flow buckets to the current minute/hour/day so labels are unique; show overdue due-times, sub-second durations, and consumed queues on workers.
 - Flag queues with queued messages but no active in-flight tasks, and rename the queue execution column to reflect failures/retries.
 - Group recent failures by task and exception, normalize exception class names, add queue/worker dashboard and log filters, task-table presets, KPI prior-value tooltips, compact Needs Attention rows, flow-chart peak markers and accessible data table, and Redis byte/eviction Prometheus metrics.
+- Aggregate error groups over the full bounded failure set (up to `SALADBAR_MAX_RESULT_RECORDS`, with an explicit "based on latest N" label when capped), show overdue next-due times on task detail, and add individually removable filter chips plus a scoped back link on Task Logs.
 
 ### Added
 - Show schedule health and next due time on task detail pages.

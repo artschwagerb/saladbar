@@ -363,6 +363,29 @@ class ResultListFilterTests(TestCase):
         self.assertEqual(response.context["filter_task_name"], "foo")
         self.assertEqual(response.context["filter_date_from"], "2024-01-01")
         self.assertEqual(response.context["filter_date_to"], "2024-12-31")
+        self.assertContains(response, "status: FAILURE")
+        self.assertContains(response, "×")
+
+    def test_query_replace_template_tag(self):
+        from django.template import Context, Template
+        request = RequestFactory().get("/saladbar/results/?status=FAILURE&task_name=a&page=2")
+        rendered = Template(
+            "{% load saladbar_tags %}{% query_replace status=None task_name='b' %}"
+        ).render(Context({"request": request}))
+        self.assertEqual(rendered, "?task_name=b")
+
+    def test_individual_filter_chips_and_dashboard_scope_link(self):
+        response = self.client.get("/saladbar/results/", {
+            "status": "FAILURE", "task_name": "send_email", "queue": "bulk",
+            "worker": "worker-a",
+        })
+        self.assertContains(response, "task: send_email ×")
+        self.assertContains(response, "queue: bulk ×")
+        self.assertContains(response, "worker: worker-a ×")
+        self.assertEqual(
+            response.context["dashboard_url"],
+            "/saladbar/?task=send_email&queue=bulk&worker=worker-a",
+        )
 
     def test_empty_result_with_filters(self):
         response = self.client.get("/saladbar/results/", {"task_name": "nonexistent"})
@@ -664,6 +687,19 @@ class DashboardScopeAndOperationsTests(TestCase):
         self.assertContains(response, "5 messages queued in broker")
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_error_group_counts_match_total_when_more_than_100_failures(self, mock_infra):
+        TaskResult.objects.bulk_create([
+            TaskResult(task_id=f"bulk-fail-{i}", task_name="app.bulk_fail", status="FAILURE",
+                       result="ValueError: bad")
+            for i in range(120)
+        ])
+        response = self.client.get("/saladbar/")
+        self.assertEqual(response.context["failures"], 120)
+        groups = response.context["error_groups"]
+        self.assertEqual(sum(g["count"] for g in groups), 120)
+        self.assertFalse(response.context["failure_groups_capped"])
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_failure_adds_attention_item_linking_to_failures(self, mock_infra):
         TaskResult.objects.create(task_id="bad", task_name="app.bad", status="FAILURE")
         response = self.client.get("/saladbar/")
@@ -858,6 +894,15 @@ class TaskDetailHealthTests(TestCase):
         response = self.client.get(f"/saladbar/tasks/{self.task.pk}/")
         self.assertIsNone(response.context["task_health"])
         self.assertIsNone(response.context["next_due"])
+
+    def test_overdue_next_due_is_shown_as_overdue(self):
+        PeriodicTask.objects.filter(pk=self.task.pk).update(
+            last_run_at=timezone.now() - timedelta(hours=1),
+        )
+        response = self.client.get(f"/saladbar/tasks/{self.task.pk}/")
+        self.assertTrue(response.context["next_due_overdue"])
+        self.assertContains(response, "due ")
+        self.assertContains(response, "ago")
 
 
 class TaskStatusFalsyResultTests(TestCase):

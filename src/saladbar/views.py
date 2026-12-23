@@ -1050,10 +1050,12 @@ def dashboard(request):
                 "value": flow_table_rows[idx]["net_gap"],
             }
 
+    failure_limit = get_max_result_records()
     recent_failure_qs = list(
-        results_qs.filter(status="FAILURE").order_by("-date_done")[:100]
+        results_qs.filter(status="FAILURE").order_by("-date_done")[:failure_limit]
         .values("id", "task_name", "periodic_task_name", "date_done", "result", "traceback")
     )
+    failure_groups_capped = failures > len(recent_failure_qs)
 
     for failure in recent_failure_qs:
         failure["display_task_name"] = _failure_display_name(failure)
@@ -1237,6 +1239,9 @@ def dashboard(request):
         "error_groups": error_groups,
         "recent_failures": recent_failures,
         "recent_failure_groups": recent_failure_groups,
+        "failure_groups_capped": failure_groups_capped,
+        "failure_groups_scanned": len(recent_failure_qs),
+        "failure_limit": failure_limit,
         "workers": workers,
         "active_tasks": active_tasks,
         "reserved_tasks": reserved_tasks,
@@ -1393,6 +1398,7 @@ def _render_task_detail(request, task):
 
     window = schedule_window(task, now)
     next_due = window.due if window else None
+    next_due_overdue = bool(next_due and next_due <= now)
     task_health = _task_schedule_status(task, window, now)
 
     return render(request, "saladbar/task_detail.html", _ctx({
@@ -1405,6 +1411,7 @@ def _render_task_detail(request, task):
         "failure_count": failure_count,
         "retry_count": retry_count,
         "next_due": next_due,
+        "next_due_overdue": next_due_overdue,
         "task_health": task_health,
         "runtime_chart_labels": json.dumps(runtime_chart_labels),
         "runtime_chart_data": json.dumps(runtime_chart_data),
@@ -1508,8 +1515,20 @@ def result_list(request):
 
     page = Paginator(qs, 50).get_page(request.GET.get("page"))
 
+    dashboard_params = {}
+    if filter_task_name:
+        dashboard_params["task"] = filter_task_name
+    if filter_queue:
+        dashboard_params["queue"] = filter_queue
+    if filter_worker:
+        dashboard_params["worker"] = filter_worker
+    dashboard_url = reverse("saladbar:dashboard")
+    if dashboard_params:
+        dashboard_url += "?" + urlencode(dashboard_params)
+
     return render(request, "saladbar/result_list.html", _ctx({
         "results": page.object_list,
+        "dashboard_url": dashboard_url,
         **_pagination_context(request, page),
         "filter_status": filter_status,
         "filter_task_name": filter_task_name,

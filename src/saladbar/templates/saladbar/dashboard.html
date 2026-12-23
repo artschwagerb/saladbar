@@ -537,7 +537,12 @@
     </div>
     {% if error_groups %}
     <div class="card mb-4">
-        <div class="card-header d-flex align-items-center gap-2"><i class="fa-solid fa-bug" style="color: #94a3b8;"></i> Errors by Type</div>
+        <div class="card-header d-flex align-items-center gap-2">
+            <i class="fa-solid fa-bug" style="color: #94a3b8;"></i> Errors by Type
+            <span class="text-muted fw-normal ms-auto" style="font-size: 0.72rem;">
+                {% if failure_groups_capped %}based on latest {{ failure_groups_scanned }} of {{ failures }} failures{% else %}{{ failures }} failure{{ failures|pluralize }}{% endif %}
+            </span>
+        </div>
         <div class="card-body p-0">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
