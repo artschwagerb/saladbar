@@ -78,6 +78,7 @@
                     <option value="">All</option>
                     <option value="SUCCESS"{% if filter_status == "SUCCESS" %} selected{% endif %}>Success</option>
                     <option value="FAILURE"{% if filter_status == "FAILURE" %} selected{% endif %}>Failure</option>
+                    <option value="RETRY"{% if filter_status == "RETRY" %} selected{% endif %}>Retry</option>
                     <option value="STARTED"{% if filter_status == "STARTED" %} selected{% endif %}>Started</option>
                     <option value="PENDING"{% if filter_status == "PENDING" %} selected{% endif %}>Pending</option>
                     <option value="REVOKED"{% if filter_status == "REVOKED" %} selected{% endif %}>Revoked</option>

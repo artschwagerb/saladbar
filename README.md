@@ -103,7 +103,7 @@ Assign these to users or groups via the Django admin.
 - 24-hour schedule timeline visualization
 - Queue depth and throughput monitoring
 - Redis broker info (memory, clients, hit rate, evictions)
-- In-flight task monitoring with long-running detection
+- Currently running task monitoring with live elapsed runtime, average runtime comparison, and long-running detection
 - Error grouping by exception type
 - Task retry tracking with per-task retry counts
 - Top tasks by volume with trend indicators
@@ -145,9 +145,10 @@ schedules are logged and excluded from health counts.
 
 ### Task Detail
 
-- Execution history with runtime trend chart
+- Execution history with runtime trend chart and average line
 - Success/failure/retry counts
 - Runtime statistics (avg, min, max)
+- Schedule health and next due time
 
 ### Management Actions
 
