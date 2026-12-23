@@ -90,13 +90,15 @@
             <p class="text-muted mb-0" style="font-family: monospace; font-size: 0.85rem;">{{ task.task }}</p>
         </div>
         <div class="d-flex gap-2">
-            <form method="post" action="{% url 'saladbar:task-run' task.pk %}">
+            {% if perms.saladbar.can_manage_saladbar %}
+            <form method="post" action="{% url 'saladbar:task-run' task.pk %}" onsubmit="return confirm('Queue {{ task.name|escapejs }} now?')">
                 {% csrf_token %}
                 <input type="hidden" name="next" value="{% url 'saladbar:task-detail' task.pk %}">
                 <button type="submit" class="btn btn-primary btn-sm">
                     <i class="fa-solid fa-play me-1"></i> Run Now
                 </button>
             </form>
+            {% endif %}
             <a href="{% url 'saladbar:task-list' %}" class="btn btn-outline-secondary btn-sm">
                 <i class="fa-solid fa-arrow-left me-1"></i> Back
             </a>
@@ -119,11 +121,26 @@
                             {% else %}
                             <span class="badge bg-secondary">disabled</span>
                             {% endif %}
+                            {% if task_health == "on_schedule" %}
+                            <span class="badge bg-success ms-1">on schedule</span>
+                            {% elif task_health == "missed" %}
+                            <span class="badge bg-danger ms-1">missed window</span>
+                            {% elif task_health == "stale" %}
+                            <span class="badge bg-danger ms-1">stale</span>
+                            {% elif task_health == "never_run" %}
+                            <span class="badge bg-warning text-dark ms-1">never run · overdue</span>
+                            {% endif %}
                         </dd>
+                        {% if next_due %}
+                        <dt class="col-sm-4" style="font-size: 0.85rem;">Next Due</dt>
+                        <dd class="col-sm-8" style="font-size: 0.85rem;">
+                            {{ next_due|date:"Y-m-d H:i T" }} <span class="text-muted">({{ next_due|timeuntil }})</span>
+                        </dd>
+                        {% endif %}
                         <dt class="col-sm-4" style="font-size: 0.85rem;">Schedule</dt>
                         <dd class="col-sm-8" style="font-size: 0.85rem;">
                             <i class="fa-regular fa-clock me-1 text-muted"></i>
-                            {% if task.crontab %}{{ task.crontab }}{% elif task.interval %}{{ task.interval }}{% else %}—{% endif %}
+                            {% if task.crontab %}{{ task.crontab }}{% elif task.interval %}{{ task.interval }}{% elif task.solar %}{{ task.solar }}{% elif task.clocked %}{{ task.clocked }}{% else %}—{% endif %}
                         </dd>
                         <dt class="col-sm-4" style="font-size: 0.85rem;">Args</dt>
                         <dd class="col-sm-8" style="font-size: 0.85rem; font-family: monospace;">{{ task.args|default:"[]" }}</dd>
@@ -191,7 +208,7 @@
     {% if runtime_chart_data != "[]" %}
     <div class="card mb-4">
         <div class="card-header d-flex align-items-center gap-2">
-            <i class="fa-solid fa-chart-line" style="color: #3b82f6;"></i> Runtime Trend (Last 50 Runs)
+            <i class="fa-solid fa-chart-line" style="color: #3b82f6;"></i> Runtime Trend
         </div>
         <div class="card-body">
             <div style="position: relative; height: 200px;">
@@ -266,40 +283,39 @@
 {% if runtime_chart_data != "[]" %}
 <script src="{% static 'saladbar/js/chart.min.js' %}"></script>
 <script>
+    const runtimeData = {{ runtime_chart_data|safe }};
+    const runtimeAvg = {{ avg_runtime }};
     new Chart(document.getElementById('runtimeChart'), {
         type: 'line',
         data: {
             labels: {{ runtime_chart_labels|safe }},
             datasets: [{
                 label: 'Runtime (s)',
-                data: {{ runtime_chart_data|safe }},
+                data: runtimeData,
                 borderColor: '#3b82f6',
                 backgroundColor: 'rgba(59,130,246,0.1)',
                 fill: true,
                 tension: 0.3,
                 pointRadius: 3,
                 pointBackgroundColor: '#3b82f6',
-                spanGaps: true,
+                spanGaps: false,
+            }, {
+                label: 'Average ({{ avg_runtime }}s)',
+                data: runtimeData.map(() => runtimeAvg),
+                borderColor: '#94a3b8',
+                borderDash: [5, 5],
+                borderWidth: 1,
+                pointRadius: 0,
+                pointHoverRadius: 0,
+                fill: false,
+                tension: 0,
             }],
         },
         options: {
             responsive: true,
             maintainAspectRatio: false,
             plugins: {
-                legend: { display: false },
-                annotation: {
-                    annotations: {
-                        avgLine: {
-                            type: 'line',
-                            yMin: {{ avg_runtime }},
-                            yMax: {{ avg_runtime }},
-                            borderColor: '#94a3b8',
-                            borderDash: [5, 5],
-                            borderWidth: 1,
-                            label: { display: true, content: 'avg {{ avg_runtime }}s', position: 'end', font: { size: 10 }, color: '#94a3b8' },
-                        }
-                    }
-                }
+                legend: { display: true, position: 'bottom', labels: { boxWidth: 12, font: { size: 11 }, usePointStyle: true } },
             },
             scales: {
                 x: { grid: { display: false }, ticks: { font: { size: 10 }, maxTicksLimit: 10 } },

@@ -91,7 +91,11 @@
             <h1 class="fw-bold">Salad Bar</h1>
             <p class="text-muted mb-0">Celery task monitoring, worker management, and queue analytics.</p>
         </div>
-        <div class="d-flex align-items-center gap-2">
+        <div class="d-flex align-items-center gap-2 flex-wrap justify-content-end">
+            <small class="text-muted">Updated {{ updated_at|date:"H:i:s" }}</small>
+            <a href="{% url 'saladbar:dashboard' %}" class="btn btn-outline-secondary btn-sm" title="Refresh dashboard">
+                <i class="fa-solid fa-arrows-rotate me-1"></i> Refresh
+            </a>
             <button id="autoRefreshBtn" class="btn btn-outline-secondary btn-sm refresh-toggle" title="Auto-refresh every 5 minutes">
                 <i class="fa-solid fa-rotate me-1"></i> <span id="autoRefreshLabel">Auto-refresh</span>
             </button>
@@ -113,9 +117,9 @@
     </div>
 
     <!-- Stats Row -->
-    <div class="row g-3 mb-4">
+    <div class="row row-cols-2 row-cols-md-4 row-cols-xl-7 g-3 mb-4">
         <div class="col">
-            <div class="stat-card h-100" style="border-left: 4px solid #10b981;">
+            <a href="{% url 'saladbar:result-list' %}" class="stat-card h-100 d-block text-decoration-none text-reset" style="border-left: 4px solid #10b981;">
                 <div class="d-flex justify-content-between align-items-start">
                     <div>
                         <div class="stat-label">Tasks (24h)</div>
@@ -123,10 +127,10 @@
                     </div>
                     <i class="fa-solid fa-list-check stat-icon" style="color: #10b981;"></i>
                 </div>
-            </div>
+            </a>
         </div>
         <div class="col">
-            <div class="stat-card h-100" style="border-left: 4px solid #3b82f6;">
+            <a href="{% url 'saladbar:result-list' %}?status=SUCCESS" class="stat-card h-100 d-block text-decoration-none text-reset" style="border-left: 4px solid #3b82f6;">
                 <div class="d-flex justify-content-between align-items-start">
                     <div>
                         <div class="stat-label">Success (24h)</div>
@@ -134,10 +138,10 @@
                     </div>
                     <i class="fa-solid fa-chart-line stat-icon" style="color: #3b82f6;"></i>
                 </div>
-            </div>
+            </a>
         </div>
         <div class="col">
-            <div class="stat-card h-100" style="border-left: 4px solid #b91c1c;">
+            <a href="{% url 'saladbar:result-list' %}?status=FAILURE" class="stat-card h-100 d-block text-decoration-none text-reset" style="border-left: 4px solid #b91c1c;">
                 <div class="d-flex justify-content-between align-items-start">
                     <div>
                         <div class="stat-label">Failures (24h)</div>
@@ -145,10 +149,10 @@
                     </div>
                     <i class="fa-solid fa-triangle-exclamation stat-icon" style="color: #b91c1c;"></i>
                 </div>
-            </div>
+            </a>
         </div>
         <div class="col">
-            <div class="stat-card h-100" style="border-left: 4px solid #f59e0b;">
+            <a href="{% url 'saladbar:result-list' %}?status=RETRY" class="stat-card h-100 d-block text-decoration-none text-reset" style="border-left: 4px solid #f59e0b;">
                 <div class="d-flex justify-content-between align-items-start">
                     <div>
                         <div class="stat-label">Retries (24h)</div>
@@ -156,7 +160,7 @@
                     </div>
                     <i class="fa-solid fa-arrows-rotate stat-icon" style="color: #f59e0b;"></i>
                 </div>
-            </div>
+            </a>
         </div>
         <div class="col">
             <div class="stat-card h-100" style="border-left: 4px solid #f59e0b;">
@@ -195,7 +199,7 @@
 
     <!-- Periodic Task Health -->
     <div class="section-header">
-        <i class="fa-solid fa-heartbeat" style="color: #3b82f6;"></i> Periodic Task Health (24h)
+        <i class="fa-solid fa-heartbeat" style="color: #3b82f6;"></i> Periodic Task Health
     </div>
     <div class="row g-3 mb-4">
         <div class="col-md-4">
@@ -213,7 +217,7 @@
         <div class="col-md-4">
             <div class="health-card" style="border-left: 4px solid #94a3b8;">
                 <div class="health-value" style="color: #94a3b8;">{{ periodic_never_run }}</div>
-                <div class="health-label"><i class="fa-solid fa-question me-1"></i>Never Run</div>
+                <div class="health-label"><i class="fa-solid fa-question me-1"></i>Never Run · Overdue</div>
             </div>
         </div>
     </div>
@@ -293,7 +297,7 @@
     <!-- Schedule Timeline -->
     <div class="section-header">
         <i class="fa-solid fa-calendar-days" style="color: #3b82f6;"></i> 24-Hour Schedule Timeline
-        <span style="font-size: 0.75rem; font-weight: 400; color: #64748b; margin-left: auto;">{{ schedule_timeline|length }} scheduled execution{{ schedule_timeline|length|pluralize }}</span>
+        <span style="font-size: 0.75rem; font-weight: 400; color: #64748b; margin-left: auto;">{{ schedule_execution_count }} scheduled execution{{ schedule_execution_count|pluralize }} today ({{ display_timezone }})</span>
     </div>
     <div class="card mb-4">
         <div class="card-body" style="overflow-x: auto;">
@@ -308,7 +312,7 @@
                             <span class="collapsed-label">{{ t.freq_label }}</span>
                         </a>
                         {% else %}
-                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.hour|stringformat:'02d' }}:{{ t.minute|stringformat:'02d' }} UTC">
+                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.hour|stringformat:'02d' }}:{{ t.minute|stringformat:'02d' }} {{ display_timezone }}">
                         </a>
                         {% endif %}
                         {% endfor %}
@@ -414,33 +418,40 @@
         {% endif %}
     </div>
 
-    <!-- In-Flight Tasks -->
-    {% if active_tasks or reserved_tasks %}
+    <!-- Currently Running / In-Flight Tasks -->
     <div class="section-header">
-        <i class="fa-solid fa-bolt" style="color: #f59e0b;"></i> In-Flight Tasks
+        <i class="fa-solid fa-bolt" style="color: #f59e0b;"></i> Currently Running
         <span class="badge bg-warning text-dark ms-2">{{ active_tasks|length }} active</span>
         <span class="badge bg-secondary ms-1">{{ reserved_tasks|length }} reserved</span>
     </div>
+    {% if active_tasks or reserved_tasks %}
     <div class="card mb-4">
         <div class="card-body p-0">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
-                    <thead><tr><th>Task</th><th>ID</th><th>Worker</th><th>State</th><th>Elapsed</th>{% if perms.saladbar.can_manage_saladbar %}<th></th>{% endif %}</tr></thead>
+                    <thead><tr><th>Task</th><th>ID</th><th>Worker</th><th>State</th><th class="text-end">Elapsed</th><th class="text-end">Avg Runtime</th>{% if perms.saladbar.can_manage_saladbar %}<th></th>{% endif %}</tr></thead>
                     <tbody>
                         {% for t in active_tasks %}
                         <tr{% if t.long_running %} style="background: #fef2f2;"{% endif %}>
-                            <td><span class="task-name-short">{{ t.name|default:t.type|truncatechars:70 }}</span></td>
+                            <td><a href="{% url 'saladbar:task-detail-by-name' t.name %}" class="text-decoration-none"><span class="task-name-short">{{ t.name|default:t.type|truncatechars:70 }}</span></a></td>
                             <td style="font-family: monospace; font-size: 0.8rem;">{{ t.id|truncatechars:12 }}</td>
                             <td style="font-size: 0.8rem; color: #64748b;">{{ t.worker_name|truncatechars:30 }}</td>
                             <td>
-                                <span class="badge bg-success">active</span>
+                                <span class="badge bg-success">running</span>
                                 {% if t.long_running %}
-                                <span class="badge bg-danger ms-1" data-bs-toggle="tooltip" title="Running {{ t.running_seconds }}s — avg is {{ t.avg_runtime }}s (3x+ slower)">
+                                <span class="badge bg-danger ms-1" data-bs-toggle="tooltip" title="Running {{ t.running_seconds }}s — avg is {{ t.avg_runtime }}s ({{ long_running_multiplier }}x+ slower)">
                                     <i class="fa-solid fa-triangle-exclamation me-1"></i>slow
                                 </span>
                                 {% endif %}
                             </td>
-                            <td style="font-size: 0.8rem; color: #64748b; white-space: nowrap;">{% if t.running_seconds %}{{ t.running_seconds }}s{% else %}—{% endif %}</td>
+                            <td class="text-end" style="font-size: 0.8rem; color: #64748b; white-space: nowrap;">
+                                {% if t.running_seconds is not None %}
+                                <span class="running-elapsed" data-seconds="{{ t.running_seconds }}">{{ t.running_seconds|floatformat:0 }}s</span>
+                                {% else %}—{% endif %}
+                            </td>
+                            <td class="text-end" style="font-size: 0.8rem; color: #64748b; white-space: nowrap;">
+                                {% if t.avg_runtime is not None %}{{ t.avg_runtime }}s{% else %}—{% endif %}
+                            </td>
                             {% if perms.saladbar.can_manage_saladbar %}
                             <td>
                                 <form method="post" action="{% url 'saladbar:task-revoke' t.id %}" class="d-inline" onsubmit="return confirm('Revoke and terminate this task?')">
@@ -456,11 +467,12 @@
                         {% endfor %}
                         {% for t in reserved_tasks %}
                         <tr>
-                            <td><span class="task-name-short">{{ t.name|default:t.type|truncatechars:70 }}</span></td>
+                            <td><a href="{% url 'saladbar:task-detail-by-name' t.name %}" class="text-decoration-none"><span class="task-name-short">{{ t.name|default:t.type|truncatechars:70 }}</span></a></td>
                             <td style="font-family: monospace; font-size: 0.8rem;">{{ t.id|truncatechars:12 }}</td>
                             <td style="font-size: 0.8rem; color: #64748b;">{{ t.worker_name|truncatechars:30 }}</td>
                             <td><span class="badge bg-secondary">reserved</span></td>
-                            <td style="font-size: 0.8rem; color: #64748b;">—</td>
+                            <td class="text-end" style="font-size: 0.8rem; color: #64748b;">—</td>
+                            <td class="text-end" style="font-size: 0.8rem; color: #64748b;">—</td>
                             {% if perms.saladbar.can_manage_saladbar %}
                             <td>
                                 <form method="post" action="{% url 'saladbar:task-revoke' t.id %}" class="d-inline" onsubmit="return confirm('Revoke this queued task?')">
@@ -478,6 +490,12 @@
             </div>
         </div>
     </div>
+    {% else %}
+    <div class="card mb-4">
+        <div class="card-body py-3 d-flex align-items-center gap-2 text-muted" style="font-size: 0.85rem;">
+            <i class="fa-solid fa-circle-check text-success"></i> No tasks currently running.
+        </div>
+    </div>
     {% endif %}
 
     <!-- Tables Row -->
@@ -492,7 +510,7 @@
                             <tbody>
                                 {% for t in top_tasks %}
                                 <tr>
-                                    <td><span class="task-name-short">{{ t.task_name|truncatechars:70 }}</span></td>
+                                    <td><a href="{% url 'saladbar:task-detail-by-name' t.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ t.task_name|truncatechars:70 }}</span></a></td>
                                     <td class="text-end">{{ t.count }}</td>
                                     <td class="text-end">{% if t.failures > 0 %}<span class="text-danger fw-bold">{{ t.failures }}</span>{% else %}<span class="text-muted">0</span>{% endif %}</td>
                                     <td class="text-center">
@@ -526,7 +544,7 @@
                             <tbody>
                                 {% for t in slowest_tasks %}
                                 <tr>
-                                    <td><span class="task-name-short">{{ t.task_name|truncatechars:70 }}</span></td>
+                                    <td><a href="{% url 'saladbar:task-detail-by-name' t.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ t.task_name|truncatechars:70 }}</span></a></td>
                                     <td class="text-end">{{ t.avg_seconds }}s</td>
                                     <td class="text-end">{{ t.count }}</td>
                                 </tr>
@@ -578,7 +596,7 @@
                             <tbody>
                                 {% for t in failure_by_task %}
                                 <tr>
-                                    <td><span class="task-name-short">{{ t.task_name|truncatechars:60 }}</span></td>
+                                    <td><a href="{% url 'saladbar:task-detail-by-name' t.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ t.task_name|truncatechars:60 }}</span></a></td>
                                     <td class="text-end">{{ t.total }}</td>
                                     <td class="text-end fw-bold">{{ t.failures }}</td>
                                     <td class="text-end fw-bold">{% widthratio t.failures t.total 100 %}%</td>
@@ -601,6 +619,7 @@
     <!-- Recent Failures (full width) -->
     <div class="mb-4">
         <div class="section-header"><i class="fa-solid fa-circle-xmark" style="color: #94a3b8;"></i> Recent Failures</div>
+        {% if recent_failures %}
         <div class="card">
             <div class="card-body p-0">
                 <div class="table-responsive">
@@ -609,19 +628,24 @@
                         <tbody>
                             {% for f in recent_failures %}
                             <tr>
-                                <td><span class="task-name-short">{{ f.task_name|truncatechars:60 }}</span></td>
+                                <td><a href="{% url 'saladbar:task-detail-by-name' f.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ f.task_name|truncatechars:60 }}</span></a></td>
                                 <td style="white-space: nowrap; font-size: 0.8rem; color: #64748b;">{{ f.date_done|timesince }} ago</td>
                                 <td><span class="error-text" title="{{ f.result|truncatechars:300 }}">{{ f.result|truncatechars:200 }}</span></td>
                                 <td><a href="{% url 'saladbar:result-detail' f.id %}" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size: 0.75rem;"><i class="fa-solid fa-eye"></i></a></td>
                             </tr>
-                            {% empty %}
-                            <tr><td colspan="4" class="text-center text-muted py-4">No recent failures.</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
                 </div>
             </div>
         </div>
+        {% else %}
+        <div class="card">
+            <div class="card-body py-3 d-flex align-items-center gap-2 text-muted" style="font-size: 0.85rem;">
+                <i class="fa-solid fa-circle-check text-success"></i> No recent failures.
+            </div>
+        </div>
+        {% endif %}
     </div>
 
     <!-- Retries -->
@@ -636,7 +660,7 @@
                         <tbody>
                             {% for rt in retry_tasks %}
                             <tr>
-                                <td><span class="task-name-short">{{ rt.task_name|truncatechars:70 }}</span></td>
+                                <td><a href="{% url 'saladbar:task-detail-by-name' rt.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ rt.task_name|truncatechars:70 }}</span></a></td>
                                 <td class="text-end"><span class="text-warning fw-bold">{{ rt.total_retries }}</span></td>
                                 <td class="text-end">{{ rt.count }}</td>
                             </tr>
@@ -705,6 +729,27 @@
 
     // Bootstrap tooltips
     document.querySelectorAll('[data-bs-toggle="tooltip"]').forEach(el => new bootstrap.Tooltip(el));
+
+    // Tick elapsed runtime for currently running tasks every second.
+    (function() {
+        const elapsed = Array.from(document.querySelectorAll('.running-elapsed'));
+        function format(seconds) {
+            const s = Math.floor(seconds);
+            if (s < 60) return `${s}s`;
+            const m = Math.floor(s / 60);
+            if (m < 60) return `${m}m ${s % 60}s`;
+            const h = Math.floor(m / 60);
+            return `${h}h ${m % 60}m`;
+        }
+        if (!elapsed.length) return;
+        setInterval(function() {
+            elapsed.forEach(function(el) {
+                const base = parseFloat(el.dataset.seconds || '0');
+                el.dataset.seconds = base + 1;
+                el.textContent = format(base + 1);
+            });
+        }, 1000);
+    })();
 
     // Auto-refresh (default OFF, persisted in localStorage)
     (function() {

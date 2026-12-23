@@ -4,19 +4,22 @@ import logging
 import re
 import time as _time
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import redis
-from celery import signature
 from celery.result import AsyncResult
+from celery.utils.time import maybe_make_aware
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
-from django.db.models import Count, Q
-from django.db.models.functions import TruncDate, TruncHour
+from django.core.paginator import Paginator
+from django.db.models import Count, F, Q, Window
+from django.db.models.functions import RowNumber, TruncDate, TruncHour
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from django.utils.http import url_has_allowed_host_and_scheme
 from django_celery_beat.models import PeriodicTask
 from django_celery_results.models import TaskResult
@@ -37,6 +40,7 @@ from .conf import (
     get_stale_multiplier,
     get_task_history_limit,
 )
+from .schedules import schedule_window
 
 # In-memory cache for expensive Celery inspector + Redis calls
 _infra_cache = {"data": None, "ts": 0}
@@ -54,6 +58,22 @@ def _ctx(extra=None):
     if extra:
         ctx.update(extra)
     return ctx
+
+
+def _pagination_context(request, page):
+    params = request.GET.copy()
+    params.pop("page", None)
+    params.pop("all", None)  # Legacy unpaginated results links still work.
+
+    def page_url(number):
+        params["page"] = number
+        return "?" + params.urlencode()
+
+    return {
+        "page_obj": page,
+        "previous_page_url": page_url(page.previous_page_number()) if page.has_previous() else None,
+        "next_page_url": page_url(page.next_page_number()) if page.has_next() else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -187,9 +207,13 @@ def _get_in_flight_tasks(workers):
     for w in workers:
         for t in w.get("active_task_list", []):
             t["worker_name"] = w["name"]
+            t["name"] = t.get("name") or t.get("type", "")
+            t["type"] = t.get("type") or t["name"]
             active.append(t)
         for t in w.get("reserved_task_list", []):
             t["worker_name"] = w["name"]
+            t["name"] = t.get("name") or t.get("type", "")
+            t["type"] = t.get("type") or t["name"]
             reserved.append(t)
     return active, reserved
 
@@ -208,81 +232,41 @@ def _expand_crontab(ct):
     return hours, minutes
 
 
-def _get_expected_interval(task):
-    """Return the expected run interval in seconds for a periodic task, or None.
-
-    For crontab schedules, computes the smallest gap between consecutive
-    scheduled times using the parsed minute and hour fields, so schedules
-    like ``*/5 * * * *`` correctly return 300 (5 min) instead of 3600.
-    """
-    if task.interval:
-        every = task.interval.every
-        period = task.interval.period
-        multipliers = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400}
-        return every * multipliers.get(period, 60)
-    elif task.crontab:
-        try:
-            hours, minutes = _expand_crontab(task.crontab)
-        except Exception:
-            return 3600  # Fallback
-
-        # Build sorted list of all (hour, minute) pairs as minutes-from-midnight
-        times = sorted(h * 60 + m for h in hours for m in minutes)
-        if len(times) <= 1:
-            return 86400  # Runs once a day or less
-
-        # Smallest gap between consecutive runs (including wrap-around midnight)
-        min_gap = min(times[i + 1] - times[i] for i in range(len(times) - 1))
-        wrap_gap = (1440 - times[-1]) + times[0]  # midnight wrap
-        min_gap = min(min_gap, wrap_gap)
-        return min_gap * 60  # Convert minutes to seconds
-    return None
-
-
-def _get_stale_tasks(periodic_tasks, now):
-    """Find enabled tasks that haven't run within their expected schedule interval."""
+def _get_stale_tasks(periodic_tasks, now, windows=None):
+    """Find tasks whose next expected dispatch has exceeded its grace period."""
+    now = maybe_make_aware(now)
     stale_multiplier = get_stale_multiplier()
     stale = []
     for task in periodic_tasks:
-        if not task.enabled:
+        window = windows[task.pk] if windows is not None else schedule_window(task, now)
+        if window is None or now <= window.deadline(stale_multiplier):
             continue
-        if not task.last_run_at:
-            if task.date_changed and (now - task.date_changed).total_seconds() > 86400:
-                stale.append({"task": task, "reason": "Never executed", "overdue_hours": None})
-            continue
-
-        expected_seconds = _get_expected_interval(task)
-        if expected_seconds:
-            elapsed = (now - task.last_run_at).total_seconds()
-            threshold = expected_seconds * stale_multiplier
-            if elapsed > threshold:
-                overdue_hours = round((elapsed - expected_seconds) / 3600, 1)
-                stale.append({"task": task, "reason": "Overdue", "overdue_hours": overdue_hours})
-
+        stale.append({
+            "task": task,
+            "reason": "Overdue" if task.last_run_at else "Never executed",
+            "overdue_hours": round((now - window.due).total_seconds() / 3600, 1),
+        })
     return stale
 
 
-def _get_periodic_health(periodic_tasks, now, last_24h):
-    """Compute how many periodic tasks ran on schedule vs. missed in the last 24h."""
+def _get_periodic_health(periodic_tasks, now, windows=None):
+    """Classify current schedule health without a fixed 24-hour cutoff."""
+    now = maybe_make_aware(now)
     on_schedule_multiplier = get_on_schedule_multiplier()
     on_schedule = 0
     missed = 0
     never_run = 0
     for task in periodic_tasks:
-        if not task.enabled:
+        window = windows[task.pk] if windows is not None else schedule_window(task, now)
+        if window is None:
             continue
         if not task.last_run_at:
-            never_run += 1
-            continue
-        expected_seconds = _get_expected_interval(task)
-        if not expected_seconds:
-            continue
-        if task.last_run_at >= last_24h:
-            elapsed = (now - task.last_run_at).total_seconds()
-            if elapsed <= expected_seconds * on_schedule_multiplier:
-                on_schedule += 1
+            if now > window.deadline(on_schedule_multiplier):
+                never_run += 1
             else:
-                missed += 1
+                on_schedule += 1
+        elif now <= window.deadline(on_schedule_multiplier):
+            on_schedule += 1
         else:
             missed += 1
     return on_schedule, missed, never_run
@@ -324,35 +308,69 @@ def _get_error_groups(failures):
     return sorted(result, key=lambda x: -x["count"])
 
 
-def _parse_schedule_timeline(periodic_tasks):
-    """Parse crontab schedules into a 24-hour timeline for visualization.
+def _as_timezone(tz):
+    if tz is None:
+        return timezone.get_current_timezone()
+    if isinstance(tz, str):
+        return ZoneInfo(tz)
+    return tz
 
-    High-frequency tasks (>2 runs per hour) are collapsed into a single
-    entry per hour with a frequency label instead of one box per execution.
+
+def _parse_schedule_timeline(periodic_tasks, now=None):
+    """Parse crontab schedules into a 24-hour timeline for the local day.
+
+    Occurrences are evaluated in each task's own crontab timezone, honoring
+    calendar restrictions (weekday, month day, month), then converted to the
+    active Django timezone for display. High-frequency tasks (>2 runs per
+    hour) are collapsed into a single entry per hour while retaining the
+    actual run count in ``runs``.
     """
+    now = timezone.localtime(now or timezone.now())
+    display_tz = timezone.get_current_timezone()
+    display_day = now.date()
     timeline = []
     for task in periodic_tasks:
         if not task.enabled or not task.crontab:
             continue
-        ct = task.crontab
         try:
-            hours, minutes = _expand_crontab(ct)
+            schedule = task.schedule
+            tz = _as_timezone(getattr(schedule, "tz", None))
+            hours = sorted(schedule.hour)
+            minutes = sorted(schedule.minute)
+            day_of_week = set(schedule.day_of_week)
+            day_of_month = set(schedule.day_of_month)
+            month_of_year = set(schedule.month_of_year)
         except Exception:
             continue
+        if not hours or not minutes:
+            continue
+
+        # Check adjacent task-local dates so offset shifts across midnight
+        # still land in the displayed local day.
+        slots_by_hour = defaultdict(list)
+        for offset in (-1, 0, 1):
+            task_day = display_day + timedelta(days=offset)
+            if task_day.month not in month_of_year:
+                continue
+            if task_day.day not in day_of_month or (task_day.isoweekday() % 7) not in day_of_week:
+                continue
+            for h in hours:
+                for m in minutes:
+                    slot = datetime.combine(task_day, time(h, m), tzinfo=tz)
+                    local_slot = slot.astimezone(display_tz)
+                    if local_slot.date() == display_day:
+                        slots_by_hour[local_slot.hour].append(local_slot.minute)
 
         runs_per_hour = len(minutes)
+        minute_field = str(task.crontab.minute).strip()
         if runs_per_hour > 2:
-            # Collapse high-frequency tasks into one entry per hour
-            minute_field = str(ct.minute).strip()
             if minute_field == "*":
                 freq_label = "every min"
             elif "/" in minute_field:
-                step = minute_field.split("/")[1]
-                freq_label = f"every {step} min"
+                freq_label = f"every {minute_field.split('/')[1]} min"
             else:
                 freq_label = f"{runs_per_hour}x/hr"
-
-            for h in hours:
+            for h, mins in sorted(slots_by_hour.items()):
                 timeline.append({
                     "name": task.name,
                     "task": task.task,
@@ -362,10 +380,11 @@ def _parse_schedule_timeline(periodic_tasks):
                     "time_minutes": h * 60,
                     "collapsed": True,
                     "freq_label": freq_label,
+                    "runs": len(mins),
                 })
         else:
-            for h in hours:
-                for m in minutes:
+            for h, mins in sorted(slots_by_hour.items()):
+                for m in sorted(mins):
                     timeline.append({
                         "name": task.name,
                         "task": task.task,
@@ -374,6 +393,7 @@ def _parse_schedule_timeline(periodic_tasks):
                         "minute": m,
                         "time_minutes": h * 60 + m,
                         "collapsed": False,
+                        "runs": 1,
                     })
     return sorted(timeline, key=lambda x: x["time_minutes"])
 
@@ -432,6 +452,7 @@ def _parse_cron_field(field, max_val):
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def dashboard(request):
     now = timezone.now()
+    current_tz = timezone.get_current_timezone()
     last_24h = now - timedelta(hours=24)
     last_7d = now - timedelta(days=7)
     last_1h = now - timedelta(hours=1)
@@ -445,6 +466,7 @@ def dashboard(request):
         total=Count("id"),
         successes=Count("id", filter=Q(status="SUCCESS")),
         failures=Count("id", filter=Q(status="FAILURE")),
+        retries=Count("id", filter=Q(status="RETRY")),
     )
     total_24h = stats_24h["total"]
     success_24h = stats_24h["successes"]
@@ -477,6 +499,7 @@ def dashboard(request):
         [
             {"task_name": name, "avg_seconds": round(sum(times) / len(times), 1), "count": len(times)}
             for name, times in task_runtimes.items()
+            if len(times) >= 2
         ],
         key=lambda x: -x["avg_seconds"],
     )[:10]
@@ -484,7 +507,7 @@ def dashboard(request):
     # -- Hourly volume chart (reused for queue depth chart) --
     hourly_volume = list(
         results_24h
-        .annotate(hour=TruncHour("date_done"))
+        .annotate(hour=TruncHour("date_done", tzinfo=current_tz))
         .values("hour")
         .annotate(
             total=Count("id"),
@@ -496,7 +519,7 @@ def dashboard(request):
     chart_labels, chart_success, chart_failure = [], [], []
     hourly_completed_map = {}
     for entry in hourly_volume:
-        label = entry["hour"].strftime("%H:%M")
+        label = timezone.localtime(entry["hour"]).strftime("%H:%M")
         chart_labels.append(label)
         chart_success.append(entry["successes"])
         chart_failure.append(entry["failures"])
@@ -506,7 +529,7 @@ def dashboard(request):
     hourly_queued_map = dict(
         results_24h
         .filter(date_created__isnull=False)
-        .annotate(hour=TruncHour("date_created"))
+        .annotate(hour=TruncHour("date_created", tzinfo=current_tz))
         .values("hour")
         .annotate(queued=Count("id"))
         .order_by("hour")
@@ -517,14 +540,14 @@ def dashboard(request):
     queue_depth_queued = []
     queue_depth_completed = []
     for h in all_hours:
-        queue_depth_labels.append(h.strftime("%H:%M"))
+        queue_depth_labels.append(timezone.localtime(h).strftime("%H:%M"))
         queue_depth_queued.append(hourly_queued_map.get(h, 0))
         queue_depth_completed.append(hourly_completed_map.get(h, 0))
 
     # Daily volume chart (7d)
     daily_volume = (
         results_7d
-        .annotate(day=TruncDate("date_done"))
+        .annotate(day=TruncDate("date_done", tzinfo=current_tz))
         .values("day")
         .annotate(
             successes=Count("id", filter=Q(status="SUCCESS")),
@@ -594,19 +617,25 @@ def dashboard(request):
         .order_by("-failures")[:10]
     )
 
-    # -- Retry tracking (1 query) --
+    # -- Retry tracking (1 query; executions count all results for the task) --
     retry_tasks = list(
-        TaskResult.objects.filter(status="RETRY", date_done__gte=last_24h)
+        results_24h
         .values("task_name")
         .annotate(
-            total_retries=Count("id"),
+            total_retries=Count("id", filter=Q(status="RETRY")),
+            count=Count("id"),
         )
+        .filter(total_retries__gt=0)
         .order_by("-total_retries")[:10]
     )
-    total_retries_24h = sum(rt["total_retries"] for rt in retry_tasks)
+    total_retries_24h = stats_24h["retries"]
 
     # -- Per-queue stats (1 query, Python-side grouping) --
     queue_routing = getattr(settings, "CELERY_TASK_ROUTES", {})
+    try:
+        default_queue = get_celery_app().conf.task_default_queue or "celery"
+    except Exception:
+        default_queue = "celery"
     _queue_cache = {}
 
     def _resolve_queue(task_name):
@@ -614,11 +643,11 @@ def dashboard(request):
             return _queue_cache[task_name]
         for pattern, route in queue_routing.items():
             if fnmatch.fnmatch(task_name, pattern):
-                q = route.get("queue", "default") if isinstance(route, dict) else "default"
+                q = route.get("queue", default_queue) if isinstance(route, dict) else default_queue
                 _queue_cache[task_name] = q
                 return q
-        _queue_cache[task_name] = "default"
-        return "default"
+        _queue_cache[task_name] = default_queue
+        return default_queue
 
     queue_stats = defaultdict(lambda: {"total": 0, "success": 0, "failure": 0, "runtimes": []})
     for name, created, done, status in results_24h.values_list(
@@ -649,17 +678,19 @@ def dashboard(request):
 
     # -- Periodic tasks (1 query, all in-memory after this) --
     periodic_tasks = list(
-        PeriodicTask.objects.select_related("interval", "crontab").order_by("name")
+        PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked").order_by("name")
     )
     enabled_count = sum(1 for t in periodic_tasks if t.enabled)
     disabled_count = sum(1 for t in periodic_tasks if not t.enabled)
 
-    stale_tasks = _get_stale_tasks(periodic_tasks, now)
+    windows = {task.pk: schedule_window(task, now) for task in periodic_tasks}
+    stale_tasks = _get_stale_tasks(periodic_tasks, now, windows)
     periodic_on_schedule, periodic_missed, periodic_never_run = _get_periodic_health(
-        periodic_tasks, now, last_24h
+        periodic_tasks, now, windows
     )
 
-    schedule_timeline = _parse_schedule_timeline(periodic_tasks)
+    schedule_timeline = _parse_schedule_timeline(periodic_tasks, now)
+    schedule_execution_count = sum(entry.get("runs", 1) for entry in schedule_timeline)
     timeline_by_hour = defaultdict(list)
     for entry in schedule_timeline:
         timeline_by_hour[entry["hour"]].append(entry)
@@ -676,18 +707,20 @@ def dashboard(request):
     workers, redis_info = _get_infra_cached()
     active_tasks, reserved_tasks = _get_in_flight_tasks(workers)
 
-    # Long-running task detection
+    # Runtime and long-running detection for currently active tasks
     long_running_multiplier = get_long_running_multiplier()
     for t in active_tasks:
         task_name = t.get("name") or t.get("type", "")
         avg_times = task_runtimes.get(task_name)
         time_start = t.get("time_start")
-        if avg_times and time_start:
-            avg_secs = sum(avg_times) / len(avg_times)
-            running_secs = now.timestamp() - time_start
+        if time_start:
+            running_secs = max(0.0, now.timestamp() - time_start)
             t["running_seconds"] = round(running_secs, 1)
+        if avg_times:
+            avg_secs = sum(avg_times) / len(avg_times)
             t["avg_runtime"] = round(avg_secs, 1)
-            if running_secs > avg_secs * long_running_multiplier and avg_secs > 5:
+            if (time_start and t["running_seconds"] > avg_secs * long_running_multiplier
+                    and avg_secs > 5):
                 t["long_running"] = True
 
     context = _ctx({
@@ -728,8 +761,11 @@ def dashboard(request):
         # Stale / Schedule
         "stale_tasks": stale_tasks,
         "schedule_timeline": schedule_timeline,
+        "schedule_execution_count": schedule_execution_count,
         "timeline_hours": timeline_hours,
-        "current_hour": now.hour,
+        "current_hour": timezone.localtime(now).hour,
+        "updated_at": now,
+        "display_timezone": timezone.get_current_timezone_name(),
         # Periodic health
         "periodic_on_schedule": periodic_on_schedule,
         "periodic_missed": periodic_missed,
@@ -738,6 +774,7 @@ def dashboard(request):
         "workers": workers,
         "active_tasks": active_tasks,
         "reserved_tasks": reserved_tasks,
+        "long_running_multiplier": long_running_multiplier,
         "redis_info": redis_info,
     })
     return render(request, "saladbar/dashboard.html", context)
@@ -746,7 +783,7 @@ def dashboard(request):
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def task_list(request):
-    qs = PeriodicTask.objects.select_related("interval", "crontab").order_by("name")
+    qs = PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked").order_by("name", "pk")
 
     # Server-side filters
     filter_enabled = request.GET.get("enabled", "")
@@ -770,7 +807,8 @@ def task_list(request):
     elif filter_type == "clocked":
         qs = qs.filter(clocked__isnull=False)
 
-    tasks = list(qs)
+    page = Paginator(qs, 50).get_page(request.GET.get("page"))
+    tasks = list(page.object_list)
 
     # Bulk-fetch latest result and run history to avoid N+1 queries
     task_names = {task.task for task in tasks}
@@ -780,7 +818,14 @@ def task_list(request):
     if task_names:
         for result in (
             TaskResult.objects.filter(task_name__in=task_names)
-            .order_by("task_name", "-date_done")
+            .only("task_name", "status", "date_done")
+            .annotate(history_rank=Window(
+                expression=RowNumber(),
+                partition_by=[F("task_name")],
+                order_by=[F("date_done").desc(), F("pk").desc()],
+            ))
+            .filter(history_rank__lte=10)
+            .order_by("task_name", "-date_done", "-pk")
         ):
             name = result.task_name
             if name not in latest_results:
@@ -797,24 +842,26 @@ def task_list(request):
         "filter_enabled": filter_enabled,
         "filter_search": filter_search,
         "filter_type": filter_type,
+        **_pagination_context(request, page),
     }))
 
 
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def task_detail(request, pk):
-    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab"), pk=pk)
+    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked"), pk=pk)
     return _render_task_detail(request, task)
 
 
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def task_detail_by_name(request, task_name):
-    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab"), task=task_name)
+    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked"), task=task_name)
     return _render_task_detail(request, task)
 
 
 def _render_task_detail(request, task):
+    now = timezone.now()
     results = list(
         TaskResult.objects.filter(task_name=task.task)
         .order_by("-date_done")[:get_task_history_limit()]
@@ -824,18 +871,17 @@ def _render_task_detail(request, task):
     runtimes = []
     runtime_chart_labels = []
     runtime_chart_data = []
-    runtime_chart_colors = []
     for r in reversed(results):  # Oldest first for chart
         if r.date_created and r.date_done and r.status == "SUCCESS":
             secs = round((r.date_done - r.date_created).total_seconds(), 1)
             runtimes.append(secs)
-            runtime_chart_labels.append(r.date_done.strftime("%m/%d %H:%M"))
+            runtime_chart_labels.append(timezone.localtime(r.date_done).strftime("%m/%d %H:%M"))
             runtime_chart_data.append(secs)
-            runtime_chart_colors.append("#10b981")
         elif r.status == "FAILURE":
-            runtime_chart_labels.append(r.date_done.strftime("%m/%d %H:%M") if r.date_done else "?")
+            runtime_chart_labels.append(
+                timezone.localtime(r.date_done).strftime("%m/%d %H:%M") if r.date_done else "?"
+            )
             runtime_chart_data.append(None)  # Gap in line
-            runtime_chart_colors.append("#ef4444")
 
     avg_runtime = round(sum(runtimes) / len(runtimes), 1) if runtimes else 0
     min_runtime = round(min(runtimes), 1) if runtimes else 0
@@ -844,6 +890,21 @@ def _render_task_detail(request, task):
     success_count = sum(1 for r in results if r.status == "SUCCESS")
     failure_count = sum(1 for r in results if r.status == "FAILURE")
     retry_count = sum(1 for r in results if r.status == "RETRY")
+
+    window = schedule_window(task, now)
+    next_due = window.due if window else None
+    task_health = None
+    if window is not None:
+        stale_deadline = window.deadline(get_stale_multiplier())
+        on_schedule_deadline = window.deadline(get_on_schedule_multiplier())
+        if not task.last_run_at and now > on_schedule_deadline:
+            task_health = "never_run"
+        elif now > stale_deadline:
+            task_health = "stale"
+        elif now > on_schedule_deadline:
+            task_health = "missed"
+        else:
+            task_health = "on_schedule"
 
     return render(request, "saladbar/task_detail.html", _ctx({
         "task": task,
@@ -854,6 +915,8 @@ def _render_task_detail(request, task):
         "success_count": success_count,
         "failure_count": failure_count,
         "retry_count": retry_count,
+        "next_due": next_due,
+        "task_health": task_health,
         "runtime_chart_labels": json.dumps(runtime_chart_labels),
         "runtime_chart_data": json.dumps(runtime_chart_data),
     }))
@@ -869,8 +932,22 @@ def task_run(request, pk):
     try:
         args = json.loads(task.args or "[]")
         kwargs = json.loads(task.kwargs or "{}")
-        sig = signature(task.task, args=args, kwargs=kwargs)
-        sig.apply_async()
+        headers = json.loads(task.headers or "{}")
+        if not isinstance(args, list) or not isinstance(kwargs, dict) or not isinstance(headers, dict):
+            raise ValueError("Task args must be a JSON list; kwargs and headers must be JSON objects")
+        # Match Beat's delivery options without constructing a ModelEntry,
+        # which can modify the schedule when it encounters invalid data.
+        options = {
+            name: getattr(task, name)
+            for name in ("queue", "exchange", "routing_key", "priority")
+            if getattr(task, name) is not None
+        }
+        if task.expires_ is not None:
+            options["expires"] = task.expires_
+        headers["periodic_task_name"] = task.name
+        options["headers"] = headers
+        celery_app = get_celery_app()
+        celery_app.signature(task.task, args=args, kwargs=kwargs).apply_async(**options)
         messages.success(request, f"Task '{task.name}' has been queued.")
     except Exception as e:
         messages.error(request, f"Failed to queue task: {e}")
@@ -904,11 +981,9 @@ def task_revoke(request, task_id):
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def result_list(request):
-    limit = 1000
-    if request.GET.get("all"):
-        limit = 5000
-
-    qs = TaskResult.objects.order_by("-date_done")
+    qs = TaskResult.objects.only(
+        "task_name", "task_id", "status", "date_created", "date_done", "worker"
+    ).order_by("-date_done", "-pk")
 
     # Server-side filters
     filter_status = request.GET.get("status", "")
@@ -916,20 +991,31 @@ def result_list(request):
     filter_date_from = request.GET.get("date_from", "")
     filter_date_to = request.GET.get("date_to", "")
 
+    def day_start(day):
+        naive = datetime.combine(day, time.min)
+        if settings.USE_TZ:
+            return timezone.make_aware(naive, timezone.get_current_timezone())
+        return naive
+
     if filter_status:
         qs = qs.filter(status=filter_status)
     if filter_task_name:
         qs = qs.filter(task_name__icontains=filter_task_name)
     if filter_date_from:
-        qs = qs.filter(date_done__gte=filter_date_from)
+        date_from = parse_date(filter_date_from)
+        if date_from:
+            qs = qs.filter(date_done__gte=day_start(date_from))
     if filter_date_to:
-        qs = qs.filter(date_done__lte=filter_date_to)
+        date_to = parse_date(filter_date_to)
+        if date_to:
+            # Include the whole end date in the active timezone.
+            qs = qs.filter(date_done__lt=day_start(date_to + timedelta(days=1)))
 
-    results = qs[:limit]
+    page = Paginator(qs, 50).get_page(request.GET.get("page"))
 
     return render(request, "saladbar/result_list.html", _ctx({
-        "results": results,
-        "limit": limit,
+        "results": page.object_list,
+        **_pagination_context(request, page),
         "filter_status": filter_status,
         "filter_task_name": filter_task_name,
         "filter_date_from": filter_date_from,
@@ -988,7 +1074,10 @@ def task_status(request, task_id):
     return JsonResponse({
         "task_id": task_id,
         "status": result.status,
-        "result": str(result.result)[:get_api_result_truncation()] if result.result else None,
+        "result": (
+            str(result.result)[:get_api_result_truncation()]
+            if result.result is not None else None
+        ),
     })
 
 
@@ -1055,7 +1144,7 @@ def prometheus_metrics(request):
 
     # -- Periodic tasks: stale count --
     periodic_tasks = list(
-        PeriodicTask.objects.select_related("interval", "crontab").filter(enabled=True)
+        PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked").filter(enabled=True)
     )
     stale_tasks = _get_stale_tasks(periodic_tasks, now)
     lines.append("# HELP saladbar_periodic_tasks_stale Number of stale periodic tasks")

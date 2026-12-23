@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
@@ -413,8 +413,10 @@ class RetryTrackingDashboardTests(TestCase):
         # Sorted by total_retries desc, flaky_task has 3 retries
         self.assertEqual(retry_tasks[0]["task_name"], "app.flaky_task")
         self.assertEqual(retry_tasks[0]["total_retries"], 3)
+        self.assertEqual(retry_tasks[0]["count"], 5)
         self.assertEqual(retry_tasks[1]["task_name"], "app.other_task")
         self.assertEqual(retry_tasks[1]["total_retries"], 1)
+        self.assertEqual(retry_tasks[1]["count"], 1)
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_dashboard_total_retries_24h(self, mock_infra):
@@ -426,6 +428,7 @@ class RetryTrackingDashboardTests(TestCase):
         response = self.client.get("/saladbar/")
         self.assertContains(response, "Tasks with Retries")
         self.assertContains(response, "app.flaky_task")
+        self.assertContains(response, "5")
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_dashboard_no_retries_hides_section(self, mock_infra):
@@ -472,6 +475,169 @@ class RetryTrackingTaskDetailTests(TestCase):
         TaskResult.objects.filter(status="RETRY").delete()
         response = self.client.get(f"/saladbar/tasks/{self.task.pk}/")
         self.assertEqual(response.context["retry_count"], 0)
+
+
+class ResultListDateRangeTests(TestCase):
+    def setUp(self):
+        self.view_perm, _ = _get_or_create_permissions()
+        self.user = User.objects.create_user(username="viewer", password="testpass")
+        self.user.user_permissions.add(self.view_perm)
+        self.client.login(username="viewer", password="testpass")
+        tz = timezone.get_current_timezone()
+        on_end = TaskResult.objects.create(
+            task_id="on-end-date", task_name="app.job", status="SUCCESS",
+        )
+        next_day = TaskResult.objects.create(
+            task_id="next-day", task_name="app.job", status="SUCCESS",
+        )
+        # date_done uses auto_now_add, so override it after creation.
+        TaskResult.objects.filter(pk=on_end.pk).update(
+            date_done=datetime(2026, 6, 15, 23, 30, tzinfo=tz),
+            date_created=datetime(2026, 6, 15, 23, 29, tzinfo=tz),
+        )
+        TaskResult.objects.filter(pk=next_day.pk).update(
+            date_done=datetime(2026, 6, 16, 0, 1, tzinfo=tz),
+            date_created=datetime(2026, 6, 16, 0, 0, tzinfo=tz),
+        )
+
+    def test_date_to_includes_whole_end_date(self):
+        response = self.client.get("/saladbar/results/", {
+            "date_from": "2026-06-15", "date_to": "2026-06-15",
+        })
+        results = list(response.context["results"])
+        self.assertEqual([r.task_id for r in results], ["on-end-date"])
+
+    def test_invalid_date_filter_is_ignored(self):
+        response = self.client.get("/saladbar/results/", {"date_to": "not-a-date"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.context["results"]), 2)
+
+
+class DashboardUsabilityTests(TestCase):
+    def setUp(self):
+        self.view_perm, _ = _get_or_create_permissions()
+        self.user = User.objects.create_user(username="viewer", password="testpass")
+        self.user.user_permissions.add(self.view_perm)
+        self.client.login(username="viewer", password="testpass")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_slowest_tasks_ignores_single_run_tasks(self, mock_infra):
+        now = timezone.now()
+        for i, secs in enumerate([300, 200]):
+            TaskResult.objects.create(
+                task_id=f"once-{i}", task_name=f"app.one_off_{i}", status="SUCCESS",
+                date_created=now - timedelta(seconds=secs, minutes=1),
+                date_done=now - timedelta(minutes=1),
+            )
+        for i, secs in enumerate([30, 30]):
+            TaskResult.objects.create(
+                task_id=f"repeat-{i}", task_name="app.recurring", status="SUCCESS",
+                date_created=now - timedelta(seconds=secs, minutes=1 + i),
+                date_done=now - timedelta(minutes=1 + i),
+            )
+        response = self.client.get("/saladbar/")
+        slowest = response.context["slowest_tasks"]
+        self.assertEqual([t["task_name"] for t in slowest], ["app.recurring"])
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_dashboard_links_task_names_and_shows_refresh(self, mock_infra):
+        now = timezone.now()
+        TaskResult.objects.create(
+            task_id="linked-1", task_name="app.linked_task", status="SUCCESS",
+            date_created=now - timedelta(seconds=5), date_done=now,
+        )
+        response = self.client.get("/saladbar/")
+        self.assertContains(response, "/saladbar/tasks/app.linked_task/")
+        self.assertContains(response, "Updated")
+        self.assertContains(response, "Refresh")
+
+    @patch("saladbar.views._get_infra_cached")
+    def test_running_tasks_show_elapsed_runtime_without_history(self, mock_infra):
+        now = timezone.now()
+        worker = {
+            "name": "celery@worker-1",
+            "active_task_list": [{
+                "id": "abcdef123456", "name": "app.running_task",
+                "time_start": now.timestamp() - 95,
+            }],
+            "reserved_task_list": [],
+        }
+        mock_infra.return_value = ([worker], {"connected": False})
+        response = self.client.get("/saladbar/")
+        self.assertContains(response, "Currently Running")
+        self.assertContains(response, "app.running_task")
+        self.assertContains(response, "running-elapsed")
+        active = response.context["active_tasks"]
+        self.assertEqual(len(active), 1)
+        self.assertGreaterEqual(active[0]["running_seconds"], 94)
+        self.assertNotIn("avg_runtime", active[0])
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_running_section_renders_empty_state(self, mock_infra):
+        response = self.client.get("/saladbar/")
+        self.assertContains(response, "Currently Running")
+        self.assertContains(response, "No tasks currently running.")
+
+    @patch("saladbar.views.get_celery_app")
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_queue_stats_use_celery_default_queue(self, mock_infra, mock_app):
+        mock_app.return_value.conf.task_default_queue = "celery"
+        now = timezone.now()
+        TaskResult.objects.create(
+            task_id="q-1", task_name="app.unrouted", status="SUCCESS",
+            date_created=now - timedelta(seconds=5), date_done=now,
+        )
+        response = self.client.get("/saladbar/")
+        self.assertEqual([q["name"] for q in response.context["queue_summary"]], ["celery"])
+
+
+class TaskDetailHealthTests(TestCase):
+    def setUp(self):
+        self.view_perm, _ = _get_or_create_permissions()
+        self.user = User.objects.create_user(username="viewer", password="testpass")
+        self.user.user_permissions.add(self.view_perm)
+        self.client.login(username="viewer", password="testpass")
+        self.task = PeriodicTask.objects.create(
+            name="Hourly Job", task="app.hourly",
+            interval=IntervalSchedule.objects.create(every=1, period="hours"),
+            last_run_at=timezone.now() - timedelta(minutes=5),
+        )
+
+    def test_task_detail_shows_next_due_and_health(self):
+        response = self.client.get(f"/saladbar/tasks/{self.task.pk}/")
+        self.assertIsNotNone(response.context["next_due"])
+        self.assertEqual(response.context["task_health"], "on_schedule")
+        self.assertContains(response, "Next Due")
+        self.assertContains(response, "on schedule")
+
+    def test_overdue_task_is_marked_missed(self):
+        PeriodicTask.objects.filter(pk=self.task.pk).update(
+            last_run_at=timezone.now() - timedelta(hours=1, minutes=50),
+        )
+        response = self.client.get(f"/saladbar/tasks/{self.task.pk}/")
+        self.assertEqual(response.context["task_health"], "missed")
+        self.assertContains(response, "missed window")
+
+    def test_disabled_task_has_no_health(self):
+        PeriodicTask.objects.filter(pk=self.task.pk).update(enabled=False)
+        response = self.client.get(f"/saladbar/tasks/{self.task.pk}/")
+        self.assertIsNone(response.context["task_health"])
+        self.assertIsNone(response.context["next_due"])
+
+
+class TaskStatusFalsyResultTests(TestCase):
+    def setUp(self):
+        self.view_perm, _ = _get_or_create_permissions()
+        self.user = User.objects.create_user(username="viewer", password="testpass")
+        self.user.user_permissions.add(self.view_perm)
+        self.client.login(username="viewer", password="testpass")
+
+    def test_zero_result_is_serialized(self):
+        mock_result = MagicMock(status="SUCCESS", result=0)
+        with patch("saladbar.views.get_celery_app"), \
+                patch("saladbar.views.AsyncResult", return_value=mock_result):
+            response = self.client.get("/saladbar/api/task-status/fake-id/")
+        self.assertEqual(response.json()["result"], "0")
 
 
 class PrometheusMetricsTests(TestCase):

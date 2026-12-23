@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Calculate periodic task health from Beat schedule objects, including calendar restrictions, timezones, solar events, and clocked tasks, without a fixed 24-hour cutoff.
+- Preserve the configured Celery app and periodic task delivery options when running tasks manually.
+- Show manual run controls only to users with task management permission.
+- Render retry execution counts, inclusive result date filters, and falsy task-status API results correctly.
+- Evaluate the schedule timeline in each task's timezone and calendar restrictions, and label chart/timeline times in the active timezone.
+- Render retry/revoked run-history segments and failure gaps on the task runtime chart.
+
+### Changed
+- Paginate periodic tasks and task results at 50 rows per page while preserving filters.
+- Fetch at most ten history entries per task on the visible page using a database window query; omit large result payloads from list queries.
+- Always show a Currently Running section with live elapsed runtime, average runtime, and slow-task badges.
+- Add dashboard refresh control, task drill-down links, compact empty states, and run confirmations.
+
+### Added
+- Show schedule health and next due time on task detail pages.
+- Rank slowest tasks using tasks with at least two successful runs.
+
 ## [0.1.0] - 2026-04-05
 
 ### Added

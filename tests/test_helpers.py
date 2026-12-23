@@ -1,19 +1,20 @@
-from datetime import timedelta
+from datetime import datetime, timezone as dt_timezone
 from unittest.mock import MagicMock, patch
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
+from django_celery_beat.models import CrontabSchedule, PeriodicTask
 
 import saladbar.views as views_module
 from saladbar.views import (
     _expand_crontab,
     _get_error_groups,
-    _get_expected_interval,
     _get_redis_client,
-    _get_stale_tasks,
     _parse_cron_field,
     _parse_schedule_timeline,
 )
+
+UTC = dt_timezone.utc
 
 
 class ParseCronFieldTests(TestCase):
@@ -127,54 +128,6 @@ class ExpandCrontabTests(TestCase):
         self.assertEqual(minutes, _parse_cron_field("15,45", 60))
 
 
-class GetExpectedIntervalTests(TestCase):
-    def test_interval_minutes(self):
-        task = MagicMock()
-        task.interval = MagicMock()
-        task.interval.every = 5
-        task.interval.period = "minutes"
-        task.crontab = None
-        self.assertEqual(_get_expected_interval(task), 300)
-
-    def test_interval_hours(self):
-        task = MagicMock()
-        task.interval = MagicMock()
-        task.interval.every = 1
-        task.interval.period = "hours"
-        task.crontab = None
-        self.assertEqual(_get_expected_interval(task), 3600)
-
-    def test_crontab_every_5_min(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = MagicMock()
-        task.crontab.minute = "*/5"
-        task.crontab.hour = "*"
-        self.assertEqual(_get_expected_interval(task), 300)
-
-    def test_crontab_hourly(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = MagicMock()
-        task.crontab.minute = "0"
-        task.crontab.hour = "*"
-        self.assertEqual(_get_expected_interval(task), 3600)
-
-    def test_crontab_once_daily(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = MagicMock()
-        task.crontab.minute = "0"
-        task.crontab.hour = "3"
-        self.assertEqual(_get_expected_interval(task), 86400)
-
-    def test_no_schedule(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = None
-        self.assertIsNone(_get_expected_interval(task))
-
-
 class GetErrorGroupsTests(TestCase):
     def test_groups_by_exception_type(self):
         failures = [
@@ -199,115 +152,89 @@ class GetErrorGroupsTests(TestCase):
         self.assertEqual(groups[0]["exception"], "Unknown Error")
 
 
-class GetStaleTasksTests(TestCase):
-    def test_overdue_task(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = True
-        task.last_run_at = now - timedelta(hours=3)
-        task.interval = MagicMock()
-        task.interval.every = 1
-        task.interval.period = "hours"
-        task.crontab = None
-        task.date_changed = now - timedelta(days=2)
-
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 1)
-        self.assertEqual(stale[0]["reason"], "Overdue")
-
-    def test_on_schedule_task(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = True
-        task.last_run_at = now - timedelta(minutes=30)
-        task.interval = MagicMock()
-        task.interval.every = 1
-        task.interval.period = "hours"
-        task.crontab = None
-
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 0)
-
-    def test_disabled_task_ignored(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = False
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 0)
-
-    def test_never_run_old_task(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = True
-        task.last_run_at = None
-        task.date_changed = now - timedelta(days=2)
-
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 1)
-        self.assertEqual(stale[0]["reason"], "Never executed")
-
-
+@override_settings(TIME_ZONE="UTC")
 class ParseScheduleTimelineTests(TestCase):
-    def test_simple_crontab(self):
-        task = MagicMock()
-        task.enabled = True
-        task.crontab = MagicMock()
-        task.crontab.minute = "0"
-        task.crontab.hour = "6,12"
-        task.name = "test-task"
-        task.task = "app.tasks.test"
-        task.pk = 1
+    def make_task(self, name="test-task", task_name="app.tasks.test", **cron_fields):
+        cron_fields.setdefault("timezone", "UTC")
+        return PeriodicTask.objects.create(
+            name=name, task=task_name,
+            crontab=CrontabSchedule.objects.create(**cron_fields),
+        )
 
-        timeline = _parse_schedule_timeline([task])
+    def test_simple_crontab(self):
+        task = self.make_task(minute="0", hour="6,12")
+        now = datetime(2026, 9, 21, 12, tzinfo=UTC)
+
+        timeline = _parse_schedule_timeline([task], now)
         self.assertEqual(len(timeline), 2)
         self.assertEqual(timeline[0]["hour"], 6)
         self.assertEqual(timeline[1]["hour"], 12)
 
     def test_high_frequency_collapsed(self):
-        task = MagicMock()
-        task.enabled = True
-        task.crontab = MagicMock()
-        task.crontab.minute = "*/5"
-        task.crontab.hour = "0"
-        task.name = "frequent-task"
-        task.task = "app.tasks.frequent"
-        task.pk = 2
+        task = self.make_task(name="frequent-task", task_name="app.tasks.frequent",
+                              minute="*/5", hour="0")
+        now = datetime(2026, 9, 21, 12, tzinfo=UTC)
 
-        timeline = _parse_schedule_timeline([task])
+        timeline = _parse_schedule_timeline([task], now)
         self.assertEqual(len(timeline), 1)
         self.assertTrue(timeline[0]["collapsed"])
         self.assertEqual(timeline[0]["freq_label"], "every 5 min")
+        self.assertEqual(timeline[0]["runs"], 12)
 
     def test_range_step_crontab_collapsed(self):
-        task = MagicMock()
-        task.enabled = True
-        task.crontab = MagicMock()
-        task.crontab.minute = "3-59/5"
-        task.crontab.hour = "0"
-        task.name = "offset-frequent-task"
-        task.task = "app.tasks.offset_frequent"
-        task.pk = 3
+        task = self.make_task(name="offset-frequent-task", task_name="app.tasks.offset_frequent",
+                              minute="3-59/5", hour="0")
+        now = datetime(2026, 9, 21, 12, tzinfo=UTC)
 
         with self.assertNoLogs("saladbar.views", level="WARNING"):
-            timeline = _parse_schedule_timeline([task])
+            timeline = _parse_schedule_timeline([task], now)
 
         self.assertEqual(len(timeline), 1)
         self.assertTrue(timeline[0]["collapsed"])
         self.assertEqual(timeline[0]["freq_label"], "every 5 min")
 
     def test_disabled_task_excluded(self):
-        task = MagicMock()
+        task = self.make_task(minute="0", hour="6")
         task.enabled = False
-        task.crontab = MagicMock()
         timeline = _parse_schedule_timeline([task])
         self.assertEqual(len(timeline), 0)
 
     def test_no_crontab_excluded(self):
-        task = MagicMock()
-        task.enabled = True
-        task.crontab = None
+        task = PeriodicTask(name="no-cron", task="app.tasks.none")
         timeline = _parse_schedule_timeline([task])
         self.assertEqual(len(timeline), 0)
+
+    def test_task_timezone_converted_to_display_timezone(self):
+        task = self.make_task(name="ny-task", minute="0", hour="9", timezone="America/New_York")
+        # 2026-07-01 15:00 UTC is 11:00 EDT; 09:00 EDT is 13:00 UTC.
+        now = datetime(2026, 7, 1, 15, tzinfo=UTC)
+        timeline = _parse_schedule_timeline([task], now)
+        self.assertEqual(len(timeline), 1)
+        self.assertEqual(timeline[0]["hour"], 13)
+        self.assertEqual(timeline[0]["minute"], 0)
+
+    @override_settings(TIME_ZONE="America/New_York")
+    def test_occurrence_across_midnight_in_display_timezone(self):
+        task = self.make_task(name="utc-task", minute="0", hour="2", timezone="UTC")
+        # 2026-07-01 12:00 EDT is 16:00 UTC. 02:00 UTC next day is 22:00 EDT today.
+        now = datetime(2026, 7, 1, 16, tzinfo=UTC)
+        timeline = _parse_schedule_timeline([task], now)
+        self.assertEqual(len(timeline), 1)
+        self.assertEqual(timeline[0]["hour"], 22)
+
+    def test_weekday_restriction_hides_task_other_days(self):
+        task = self.make_task(minute="0", hour="9", day_of_week="mon")
+        monday = datetime(2026, 9, 21, 12, tzinfo=UTC)
+        tuesday = datetime(2026, 9, 22, 12, tzinfo=UTC)
+        self.assertEqual(len(_parse_schedule_timeline([task], monday)), 1)
+        self.assertEqual(len(_parse_schedule_timeline([task], tuesday)), 0)
+
+    def test_day_of_month_restriction(self):
+        task = self.make_task(minute="0", hour="9", day_of_month="15")
+        self.assertEqual(len(_parse_schedule_timeline(
+            [task], datetime(2026, 9, 21, 12, tzinfo=UTC))), 0)
+        self.assertEqual(len(_parse_schedule_timeline(
+            [task], datetime(2026, 9, 15, 12, tzinfo=UTC))), 1)
 
 
 class RedisConnectionPoolTests(TestCase):
