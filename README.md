@@ -97,13 +97,14 @@ Assign these to users or groups via the Django admin.
 
 ### Dashboard
 
-- Shared time-range selector (`1h` / `6h` / `24h` / `7d`) and task-name filter across stats, charts, task table, and failures
+- Shared time-range selector (`1h` / `6h` / `24h` / `7d`) plus task, queue, and worker filters across stats, charts, task table, and failures
+- Clickable workers and queues that filter the dashboard and execution logs; task-table presets for failing, slow, retrying, schedule issues, and ad-hoc tasks
 - Needs Attention strip for stale/missed schedules, failures, retries, broker backlog, and long-running tasks
 - KPI cards with prior-period deltas and drill-down links to filtered logs
-- Live Operations combining worker status/pool utilization, per-queue depth/in-flight/completed stats, and currently running tasks with live elapsed time, average runtime comparison, and long-running detection
-- Single task-flow chart with success/failure/retry bars and created-task trend; partial current bucket is labeled
+- Live Operations combining worker status/pool utilization/consumed queues, per-queue depth/in-flight/execution stats with idle-backlog warnings, and currently running tasks with live elapsed time, average runtime comparison, and long-running detection
+- Single task-flow chart with success/failure/retry bars, created-task trend, failure-peak/largest-gap markers, and an accessible data-table fallback
 - Consolidated Task Performance & Health table with queue, schedule health, next due, runs, failures, retries, avg runtime, trend, and last failure
-- Error grouping by exception type with recent failures scoped to the selected range
+- Normalized error grouping by exception type with messages, plus recent failures grouped by task and exception with count/first/latest times
 - Collapsible Redis broker info (memory, clients, hit rate, evictions)
 - Auto-refresh with countdown timer and manual refresh
 
@@ -204,13 +205,17 @@ scrape_configs:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `saladbar_tasks_total{status="..."}` | gauge | Task count by status (24h) |
+| `saladbar_task_results_24h{status="..."}` | gauge | Task results by status (24h) |
+| `saladbar_tasks_total{status="..."}` | gauge | Deprecated alias for `saladbar_task_results_24h` |
 | `saladbar_queue_depth{queue="..."}` | gauge | Messages per queue |
 | `saladbar_workers_active` | gauge | Number of active workers |
 | `saladbar_worker_pool_utilization{worker="..."}` | gauge | Pool utilization % per worker |
 | `saladbar_periodic_tasks_stale` | gauge | Number of stale periodic tasks |
 | `saladbar_task_avg_runtime_seconds{task="..."}` | gauge | Average runtime per task (24h) |
 | `saladbar_redis_connected` | gauge | Broker reachability (0/1) |
+| `saladbar_redis_memory_bytes` | gauge | Redis used memory in bytes |
+| `saladbar_redis_memory_peak_bytes` | gauge | Redis peak used memory in bytes |
+| `saladbar_redis_evicted_keys` | gauge | Evicted keys count |
 | `saladbar_redis_connected_clients` | gauge | Connected Redis clients |
 
 ### Authentication

@@ -1,5 +1,5 @@
 {% extends saladbar_base_template %}
-{% load static %}
+{% load static saladbar_tags %}
 
 {% block title %}Task Logs — Salad Bar{% endblock title %}
 
@@ -62,7 +62,7 @@
                 </ol>
             </nav>
             <h1 class="fw-bold">Task Logs</h1>
-            <p class="text-muted mb-0">{% if filter_status or filter_task_name or filter_date_from or filter_date_to %}Filtered task{% else %}Task{% endif %} results, 50 per page.</p>
+            <p class="text-muted mb-0">{% if filter_status or filter_task_name or filter_date_from or filter_date_to or filter_queue or filter_worker %}Filtered task{% else %}Task{% endif %} results, 50 per page.{% if filter_queue %} · queue: {{ filter_queue }}{% endif %}{% if filter_worker %} · worker: {{ filter_worker }}{% endif %}</p>
         </div>
         <a href="{% url 'saladbar:dashboard' %}" class="btn btn-outline-secondary btn-sm">
             <i class="fa-solid fa-arrow-left me-1"></i> Dashboard
@@ -70,7 +70,20 @@
     </div>
 
     <!-- Filter -->
+    {% if filter_status or filter_task_name or filter_date_from or filter_date_to or filter_queue or filter_worker %}
+    <div class="mb-2 d-flex flex-wrap align-items-center gap-2">
+        {% if filter_status %}<a href="{% query_replace status=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear status filter">status: {{ filter_status }} ×</a>{% endif %}
+        {% if filter_task_name %}<a href="{% query_replace task_name=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear task filter">task: {{ filter_task_name }} ×</a>{% endif %}
+        {% if filter_queue %}<a href="{% query_replace queue=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear queue filter">queue: {{ filter_queue }} ×</a>{% endif %}
+        {% if filter_worker %}<a href="{% query_replace worker=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear worker filter">worker: {{ filter_worker|truncatechars:24 }} ×</a>{% endif %}
+        {% if filter_date_from %}<a href="{% query_replace date_from=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear from date">from: {{ filter_date_from }} ×</a>{% endif %}
+        {% if filter_date_to %}<a href="{% query_replace date_to=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear to date">to: {{ filter_date_to }} ×</a>{% endif %}
+        <a href="{{ dashboard_url }}" class="btn btn-outline-secondary btn-sm py-0 px-2 ms-auto" style="font-size: 0.72rem;" title="Return to dashboard with matching task/queue/worker scope">Back to dashboard</a>
+    </div>
+    {% endif %}
     <form method="get" class="filter-bar mb-4">
+        {% if filter_queue %}<input type="hidden" name="queue" value="{{ filter_queue }}">{% endif %}
+        {% if filter_worker %}<input type="hidden" name="worker" value="{{ filter_worker }}">{% endif %}
         <div class="row g-3 align-items-end">
             <div class="col-auto">
                 <label class="form-label fw-semibold mb-1" style="font-size: 0.8rem; color: #475569;">Status</label>
@@ -98,7 +111,7 @@
             </div>
             <div class="col-auto">
                 <button type="submit" class="btn btn-primary btn-sm" style="border-radius: 8px;"><i class="fa-solid fa-filter me-1"></i>Apply</button>
-                {% if filter_status or filter_task_name or filter_date_from or filter_date_to %}
+                {% if filter_status or filter_task_name or filter_date_from or filter_date_to or filter_queue or filter_worker %}
                 <a href="{% url 'saladbar:result-list' %}" class="btn btn-outline-secondary btn-sm ms-1" style="border-radius: 8px;">Clear</a>
                 {% endif %}
             </div>

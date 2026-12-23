@@ -92,6 +92,7 @@
     .timeline-task-collapsed { background: linear-gradient(135deg, #ede9fe, #ddd6fe); border-color: #a78bfa; display: flex; align-items: center; justify-content: center; }
     .timeline-task-collapsed .collapsed-label { font-size: 0.5rem; color: #6d28d9; font-weight: 700; line-height: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .timeline-card summary { cursor: pointer; padding: 0.65rem 1rem; font-size: 0.8rem; color: #475569; font-weight: 600; }
+    .timeline-task-box:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 1px; }
 </style>
 {% endblock css %}
 
@@ -164,11 +165,11 @@
                     <div class="timeline-tasks">
                         {% for t in h.tasks %}
                         {% if t.collapsed %}
-                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box timeline-task-collapsed text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.freq_label }}">
-                            <span class="collapsed-label">{{ t.freq_label }}</span>
+                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box timeline-task-collapsed text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.freq_label }}" aria-label="{{ t.name }} at {{ h.label }}: {{ t.freq_label }}">
+                            <span class="collapsed-label" aria-hidden="true">{{ t.freq_label }}</span>
                         </a>
                         {% else %}
-                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.hour|stringformat:'02d' }}:{{ t.minute|stringformat:'02d' }} {{ display_timezone }}"></a>
+                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.hour|stringformat:'02d' }}:{{ t.minute|stringformat:'02d' }} {{ display_timezone }}" aria-label="{{ t.name }} at {{ t.hour|stringformat:'02d' }}:{{ t.minute|stringformat:'02d' }} {{ display_timezone }}"></a>
                         {% endif %}
                         {% endfor %}
                     </div>

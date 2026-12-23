@@ -21,6 +21,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Add dashboard refresh control, task drill-down links, compact empty states, and run confirmations.
 - Reorganize the dashboard around a shared time-range/task scope: Needs Attention summary, KPI deltas, Live Operations, a single task-flow chart, one Task Performance & Health table, scoped Failures & Errors, and a collapsible broker panel.
 - Move the 24-hour schedule timeline to the Periodic Tasks page.
+- Deduplicate schedule alerts in Needs Attention, parse JSON Celery failure payloads for error grouping, and resolve failure task names from periodic task metadata or error messages.
+- Align task-flow buckets to the current minute/hour/day so labels are unique; show overdue due-times, sub-second durations, and consumed queues on workers.
+- Flag queues with queued messages but no active in-flight tasks, and rename the queue execution column to reflect failures/retries.
+- Group recent failures by task and exception, normalize exception class names, add queue/worker dashboard and log filters, task-table presets, KPI prior-value tooltips, compact Needs Attention rows, flow-chart peak markers and accessible data table, and Redis byte/eviction Prometheus metrics.
+- Aggregate error groups over the full bounded failure set (up to `SALADBAR_MAX_RESULT_RECORDS`, with an explicit "based on latest N" label when capped), show overdue next-due times on task detail, and add individually removable filter chips plus a scoped back link on Task Logs.
 
 ### Added
 - Show schedule health and next due time on task detail pages.

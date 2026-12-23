@@ -134,7 +134,11 @@
                         {% if next_due %}
                         <dt class="col-sm-4" style="font-size: 0.85rem;">Next Due</dt>
                         <dd class="col-sm-8" style="font-size: 0.85rem;">
+                            {% if next_due_overdue %}
+                            <span class="text-danger fw-semibold">{{ next_due|date:"Y-m-d H:i T" }} (due {{ next_due|timesince }} ago)</span>
+                            {% else %}
                             {{ next_due|date:"Y-m-d H:i T" }} <span class="text-muted">({{ next_due|timeuntil }})</span>
+                            {% endif %}
                         </dd>
                         {% endif %}
                         <dt class="col-sm-4" style="font-size: 0.85rem;">Schedule</dt>

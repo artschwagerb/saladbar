@@ -1,5 +1,5 @@
 {% extends saladbar_base_template %}
-{% load static %}
+{% load static saladbar_tags %}
 
 {% block title %}Salad Bar — Celery Dashboard{% endblock title %}
 
@@ -29,7 +29,7 @@
     .util-bar { height: 100%; border-radius: 3px; transition: width 0.3s; }
     .task-name-short { font-weight: 600; font-size: 0.82rem; color: #1e293b; word-break: break-all; }
     .filter-bar { background: linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%); border-radius: 12px; padding: 0.75rem 1rem; border: 1px solid #e2e8f0; }
-    .attention-item { display: flex; gap: 0.75rem; align-items: flex-start; padding: 0.65rem 0.9rem; border-radius: 10px; border: 1px solid #e2e8f0; background: #fff; text-decoration: none; color: inherit; }
+    .attention-item { display: flex; gap: 0.6rem; align-items: center; padding: 0.4rem 0.75rem; border-radius: 8px; border: 1px solid #e2e8f0; background: #fff; text-decoration: none; color: inherit; }
     .attention-item:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
     .attention-danger { border-left: 4px solid #b91c1c; background: #fef2f2; }
     .attention-warning { border-left: 4px solid #d97706; background: #fffbeb; }
@@ -83,25 +83,37 @@
         </div>
     </div>
 
-    <!-- Shared time range + task scope -->
+    <!-- Shared time range + task/queue/worker scope -->
     <div class="filter-bar mb-4 d-flex flex-wrap align-items-center gap-2">
         <span class="fw-semibold" style="font-size: 0.8rem; color: #475569;">Range</span>
         <div class="btn-group btn-group-sm" role="group" aria-label="Time range">
             {% for tab in range_tabs %}
-            <a href="?range={{ tab.key }}&sort={{ sort_key }}{% if filter_task %}&task={{ filter_task|urlencode }}{% endif %}"
-               class="btn {% if tab.key == range_key %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ tab.short }}</a>
+            <a href="{% query_replace range=tab.key %}"
+               class="btn {% if tab.key == range_key %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+               title="{{ tab.label }}">{{ tab.short }}</a>
             {% endfor %}
         </div>
         <form method="get" class="d-flex align-items-center gap-2 ms-md-2">
             <input type="hidden" name="range" value="{{ range_key }}">
             <input type="hidden" name="sort" value="{{ sort_key }}">
+            <input type="hidden" name="preset" value="{{ preset_key }}">
+            {% if filter_queue %}<input type="hidden" name="queue" value="{{ filter_queue }}">{% endif %}
+            {% if filter_worker %}<input type="hidden" name="worker" value="{{ filter_worker }}">{% endif %}
             <input type="text" name="task" value="{{ filter_task }}" class="form-control form-control-sm" placeholder="Filter task name..." style="min-width: 200px;" aria-label="Filter by task name">
             <button type="submit" class="btn btn-primary btn-sm">Apply</button>
             {% if filter_task %}
-            <a href="?range={{ range_key }}&sort={{ sort_key }}" class="btn btn-outline-secondary btn-sm">Clear</a>
+            <a href="{% query_replace task=None %}" class="btn btn-outline-secondary btn-sm">Clear task</a>
             {% endif %}
         </form>
-        <span class="text-muted ms-auto" style="font-size: 0.75rem;">{{ range_label }}{% if filter_task %} · task contains “{{ filter_task }}”{% endif %}</span>
+        {% if filter_queue %}
+        <a href="{% query_replace queue=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear queue filter">queue: {{ filter_queue }} ×</a>
+        {% endif %}
+        {% if filter_worker %}
+        <a href="{% query_replace worker=None %}" class="badge bg-info text-dark text-decoration-none" title="Clear worker filter">worker: {{ filter_worker|truncatechars:24 }} ×</a>
+        {% endif %}
+        <span class="text-muted ms-auto" style="font-size: 0.75rem;" title="{{ range_note }}">
+            {{ range_label }} · {{ range_window_label }}{% if filter_task %} · task contains “{{ filter_task }}”{% endif %}
+        </span>
     </div>
 
     <!-- Needs Attention -->
@@ -137,48 +149,49 @@
     <!-- KPI row -->
     <div class="row row-cols-2 row-cols-md-3 row-cols-xl-6 g-3 mb-4">
         <div class="col">
-            <a href="{{ logs_all_url }}" class="stat-card h-100 d-block text-decoration-none text-reset">
+            <a href="{{ logs_all_url }}" class="stat-card h-100 d-block text-decoration-none text-reset" title="Recorded task results in the selected window. Prior period: {{ prior_total }}">
                 <div class="stat-label">Tasks ({{ range_key }})</div>
                 <div class="stat-value" style="color: #10b981;">{{ total }}</div>
-                <div class="stat-delta {{ delta_tasks.class }}">{{ delta_tasks.text }}</div>
+                <div class="stat-delta {{ delta_tasks.class }}" title="Prior period: {{ prior_total }} tasks">{{ delta_tasks.text }}</div>
             </a>
         </div>
         <div class="col">
-            <a href="{{ logs_success_url }}" class="stat-card h-100 d-block text-decoration-none text-reset">
+            <a href="{{ logs_success_url }}" class="stat-card h-100 d-block text-decoration-none text-reset" title="SUCCESS results divided by all recorded results (includes retries and other non-success states). Prior period: {{ prior_success_rate }}%">
                 <div class="stat-label">Success ({{ range_key }})</div>
                 <div class="stat-value" style="color: #3b82f6;">{{ success_rate }}%</div>
                 <div class="stat-sub">{{ successes }} successful</div>
-                <div class="stat-delta {{ delta_success.class }}">{{ delta_success.text }}</div>
+                <div class="stat-delta {{ delta_success.class }}" title="Prior period: {{ prior_success_rate }}%">{{ delta_success.text }}</div>
             </a>
         </div>
         <div class="col">
-            <a href="{{ logs_failure_url }}" class="stat-card h-100 d-block text-decoration-none text-reset">
+            <a href="{{ logs_failure_url }}" class="stat-card h-100 d-block text-decoration-none text-reset" title="FAILURE results in the selected window. Prior period: {{ prior_failures }}">
                 <div class="stat-label">Failures ({{ range_key }})</div>
                 <div class="stat-value" style="color: {% if failures > 0 %}#991b1b{% else %}#94a3b8{% endif %};">{{ failures }}</div>
                 <div class="stat-sub">{{ failure_rate }}% of executions</div>
-                <div class="stat-delta {{ delta_failures.class }}">{{ delta_failures.text }}</div>
+                <div class="stat-delta {{ delta_failures.class }}" title="Prior period: {{ prior_failures }} failures">{{ delta_failures.text }}</div>
             </a>
         </div>
         <div class="col">
-            <a href="{{ logs_retry_url }}" class="stat-card h-100 d-block text-decoration-none text-reset">
+            <a href="{{ logs_retry_url }}" class="stat-card h-100 d-block text-decoration-none text-reset" title="RETRY results in the selected window. Prior period: {{ prior_retries }}">
                 <div class="stat-label">Retries ({{ range_key }})</div>
                 <div class="stat-value" style="color: {% if retries > 0 %}#f59e0b{% else %}#94a3b8{% endif %};">{{ retries }}</div>
-                <div class="stat-delta {{ delta_retries.class }}">{{ delta_retries.text }}</div>
+                <div class="stat-delta {{ delta_retries.class }}" title="Prior period: {{ prior_retries }} retries">{{ delta_retries.text }}</div>
             </a>
         </div>
         <div class="col">
-            <a href="#task-breakdown" class="stat-card h-100 d-block text-decoration-none text-reset">
+            <a href="#task-breakdown" class="stat-card h-100 d-block text-decoration-none text-reset" title="Average duration of successful executions only (date_done − date_created), up to {{ range_key }} records. Prior period: {{ prior_avg_runtime }}s">
                 <div class="stat-label">Avg Runtime</div>
                 <div class="stat-value" style="color: #f59e0b;">{{ avg_runtime_s }}s</div>
-                <div class="stat-delta {{ delta_avg_runtime.class }}">{{ delta_avg_runtime.text }}</div>
+                <div class="stat-sub">successful runs</div>
+                <div class="stat-delta {{ delta_avg_runtime.class }}" title="Prior period: {{ prior_avg_runtime }}s">{{ delta_avg_runtime.text }}</div>
             </a>
         </div>
         <div class="col">
-            <a href="#flow" class="stat-card h-100 d-block text-decoration-none text-reset">
+            <a href="#flow" class="stat-card h-100 d-block text-decoration-none text-reset" title="Recorded results per minute over the last hour. Prior hour: {{ prior_throughput }}/m">
                 <div class="stat-label">Throughput</div>
                 <div class="stat-value" style="color: #8b5cf6;">{{ throughput }}/m</div>
                 <div class="stat-sub">last hour</div>
-                <div class="stat-delta {{ delta_throughput.class }}">{{ delta_throughput.text }}</div>
+                <div class="stat-delta {{ delta_throughput.class }}" title="Prior hour: {{ prior_throughput }}/m">{{ delta_throughput.text }}</div>
             </a>
         </div>
     </div>
@@ -197,11 +210,15 @@
             </div>
             <div class="worker-grid">
                 {% for worker in workers %}
-                <div class="worker-card-compact">
+                <div class="worker-card-compact" {% if filter_worker and filter_worker.lower in worker.name.lower %}style="border-color: #3b82f6; box-shadow: 0 0 0 2px rgba(59,130,246,0.15);"{% endif %}>
                     <div class="d-flex justify-content-between align-items-center mb-1">
                         <div class="worker-name">
                             <span class="status-dot me-1" style="background: {% if worker.online %}#10b981{% else %}#ef4444{% endif %};"></span>
-                            {{ worker.name }}
+                            {% if filter_worker and filter_worker.lower in worker.name.lower %}
+                            <a href="{% query_replace worker=None %}" class="text-decoration-none text-reset" title="Clear worker filter">{{ worker.name }} ×</a>
+                            {% else %}
+                            <a href="{% query_replace worker=worker.name %}" class="text-decoration-none text-reset" title="Filter dashboard to this worker">{{ worker.name }}</a>
+                            {% endif %}
                         </div>
                         <span class="badge {% if worker.online %}bg-success{% else %}bg-danger{% endif %}" style="font-size: 0.62rem;">{% if worker.online %}online{% else %}offline{% endif %}</span>
                     </div>
@@ -210,6 +227,11 @@
                         <span><i class="fa-solid fa-pause me-1"></i>{{ worker.reserved_tasks }} reserved</span>
                         {% if worker.concurrency %}<span><i class="fa-solid fa-cubes me-1"></i>{{ worker.concurrency }} slots</span>{% endif %}
                     </div>
+                    {% if worker.queues %}
+                    <div class="text-muted mb-1" style="font-size: 0.72rem;" title="Queues this worker is consuming">
+                        <i class="fa-solid fa-inbox me-1"></i>consuming: {{ worker.queues|join:", " }}
+                    </div>
+                    {% endif %}
                     {% if worker.concurrency %}
                     <div class="d-flex align-items-center gap-2">
                         <span style="font-size: 0.7rem; color: #64748b; min-width: 42px;">{{ worker.utilization }}%</span>
@@ -237,25 +259,32 @@
                                 <th>Queue</th>
                                 <th class="text-end" title="Current messages waiting in Redis">Queued</th>
                                 <th class="text-end" title="Active or reserved tasks currently assigned on workers">In-flight</th>
-                                <th class="text-end">Completed</th>
+                                <th class="text-end" title="Execution results in the selected range, including failures and retries">Executions</th>
                                 <th class="text-end">Success</th>
-                                <th class="text-end">Avg</th>
+                                <th class="text-end" title="Average successful execution runtime for this queue">Avg</th>
                             </tr></thead>
                             <tbody>
                                 {% for q in live_queues %}
-                                <tr>
-                                    <td><span class="fw-semibold" style="font-size: 0.82rem;">{{ q.name }}</span></td>
+                                <tr{% if q.idle_backlog %} style="background: #fffbeb;"{% endif %}>
+                                    <td>
+                                        {% if filter_queue == q.name %}
+                                        <a href="{% query_replace queue=None %}" class="fw-semibold text-decoration-none" style="font-size: 0.82rem;" title="Clear queue filter">{{ q.name }} ×</a>
+                                        {% else %}
+                                        <a href="{% query_replace queue=q.name %}" class="fw-semibold text-decoration-none" style="font-size: 0.82rem;" title="Filter dashboard to tasks routed to this queue">{{ q.name }}</a>
+                                        {% endif %}
+                                    </td>
                                     <td class="text-end">
                                         {% if q.depth > 100 %}<span class="badge bg-danger">{{ q.depth }}</span>
                                         {% elif q.depth > 20 %}<span class="badge bg-warning text-dark">{{ q.depth }}</span>
                                         {% else %}{{ q.depth }}{% endif %}
+                                        {% if q.idle_backlog %}<span class="badge bg-danger ms-1" style="font-size: 0.6rem;">no consumer active</span>{% endif %}
                                     </td>
                                     <td class="text-end">{{ q.active_count }}</td>
                                     <td class="text-end">
                                         {{ q.total }}{% if q.failures > 0 %}<span class="text-danger ms-1">({{ q.failures }} fail)</span>{% endif %}
                                     </td>
                                     <td class="text-end">{{ q.success_rate }}%</td>
-                                    <td class="text-end">{{ q.avg_runtime }}s</td>
+                                    <td class="text-end">{{ q.avg_runtime_display }}</td>
                                 </tr>
                                 {% empty %}
                                 <tr><td colspan="6" class="text-center text-muted py-3" style="font-size: 0.82rem;">No queue activity in this window.</td></tr>
@@ -360,8 +389,32 @@
     <div class="card mb-4">
         <div class="card-body">
             {% if has_flow_data %}
-            <div class="chart-container"><canvas id="flowChart" role="img" aria-label="Task flow over {{ range_label|lower }}: successes, failures, retries, and created tasks"></canvas></div>
-            <div class="text-muted mt-2" style="font-size: 0.72rem;">Bars are executions completed by outcome; the line shows tasks created (queued) in each {{ range_bucket }}.</div>
+            <div class="chart-container"><canvas id="flowChart" role="img" aria-label="Task flow over {{ range_label|lower }}: successes, failures, retries, and created tasks. Use the data table below for exact values."></canvas></div>
+            <div class="text-muted mt-2" style="font-size: 0.72rem;">
+                Bars are executions completed by outcome; the line shows tasks created (queued) in each {{ range_bucket }}.
+                {% if flow_peak_failure %} · <span class="text-danger">failure peak: {{ flow_peak_failure.label }} ({{ flow_peak_failure.value }})</span>{% endif %}
+                {% if flow_peak_gap %} · <span style="color: #6d28d9;">largest created−completed gap: {{ flow_peak_gap.label }} (+{{ flow_peak_gap.value }})</span>{% endif %}
+            </div>
+            <details class="mt-2">
+                <summary style="font-size: 0.75rem; color: #475569; cursor: pointer;">View chart data as table</summary>
+                <div class="table-responsive mt-2">
+                    <table class="table table-sm mb-0">
+                        <thead><tr><th>{{ range_bucket|capfirst }}</th><th class="text-end">Created</th><th class="text-end">Success</th><th class="text-end">Failed</th><th class="text-end">Retried</th><th class="text-end">Created − executions</th></tr></thead>
+                        <tbody>
+                            {% for row in flow_table_rows %}
+                            <tr>
+                                <td>{{ row.label }}</td>
+                                <td class="text-end">{{ row.created }}</td>
+                                <td class="text-end">{{ row.successes }}</td>
+                                <td class="text-end">{{ row.failures }}</td>
+                                <td class="text-end">{{ row.retries }}</td>
+                                <td class="text-end">{{ row.net_gap }}</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </details>
             {% else %}
             <div class="chart-container d-flex align-items-center justify-content-center">
                 <div class="text-center text-muted"><i class="fa-solid fa-chart-area fa-2x mb-2" style="opacity: 0.3;"></i><p class="mb-0" style="font-size: 0.85rem;">No task data in {{ range_label|lower }}</p></div>
@@ -378,9 +431,16 @@
             <span class="text-muted" style="font-size: 0.72rem; font-weight: 400;">Sort:</span>
             {% for value, label in sort_options %}
             <a class="sort-pill {% if sort_key == value %}active{% endif %}"
-               href="?range={{ range_key }}&sort={{ value }}{% if filter_task %}&task={{ filter_task|urlencode }}{% endif %}">{{ label }}</a>
+               href="{% query_replace sort=value %}">{{ label }}</a>
             {% endfor %}
         </span>
+    </div>
+    <div class="d-flex flex-wrap align-items-center gap-1 mb-2">
+        <span class="text-muted me-1" style="font-size: 0.72rem;">Show:</span>
+        {% for value, label in preset_options %}
+        <a class="sort-pill {% if preset_key == value %}active{% endif %}"
+           href="{% query_replace preset=value %}">{{ label }}</a>
+        {% endfor %}
     </div>
     <div class="card mb-4">
         <div class="card-body p-0">
@@ -414,6 +474,8 @@
                                 <span class="badge bg-danger" style="font-size: 0.68rem;">missed</span>
                                 {% elif t.schedule_status == "stale" %}
                                 <span class="badge bg-danger" style="font-size: 0.68rem;">stale</span>
+                                {% elif t.schedule_status == "never_run" and t.runs > 0 %}
+                                <span class="badge bg-warning text-dark" style="font-size: 0.68rem;">no Beat run</span>
                                 {% elif t.schedule_status == "never_run" %}
                                 <span class="badge bg-warning text-dark" style="font-size: 0.68rem;">never run</span>
                                 {% elif not t.periodic_pk %}
@@ -422,7 +484,11 @@
                                 <span class="text-muted">—</span>
                                 {% endif %}
                                 {% if t.next_due %}
-                                <div class="text-muted" style="font-size: 0.68rem; white-space: nowrap;">next {{ t.next_due|date:"M d H:i" }}</div>
+                                    {% if t.next_due_overdue %}
+                                    <div class="text-danger" style="font-size: 0.68rem; white-space: nowrap;">due {{ t.next_due|timesince }} ago</div>
+                                    {% else %}
+                                    <div class="text-muted" style="font-size: 0.68rem; white-space: nowrap;">next {{ t.next_due|date:"M d H:i" }}</div>
+                                    {% endif %}
                                 {% endif %}
                             </td>
                             <td class="text-end">{{ t.runs }}</td>
@@ -438,7 +504,7 @@
                                 <div class="text-muted" style="font-size: 0.68rem;">{{ t.retry_rate }}%</div>
                                 {% else %}<span class="text-muted">0</span>{% endif %}
                             </td>
-                            <td class="text-end">{% if t.avg_runtime is not None %}{{ t.avg_runtime }}s{% else %}—{% endif %}</td>
+                            <td class="text-end">{{ t.avg_runtime_display }}</td>
                             <td class="text-center">
                                 {% if t.trend == "improving" %}
                                 <i class="fa-solid fa-arrow-down text-success" data-bs-toggle="tooltip" title="Failure rate improving vs prior period"></i>
@@ -471,7 +537,12 @@
     </div>
     {% if error_groups %}
     <div class="card mb-4">
-        <div class="card-header d-flex align-items-center gap-2"><i class="fa-solid fa-bug" style="color: #94a3b8;"></i> Errors by Type</div>
+        <div class="card-header d-flex align-items-center gap-2">
+            <i class="fa-solid fa-bug" style="color: #94a3b8;"></i> Errors by Type
+            <span class="text-muted fw-normal ms-auto" style="font-size: 0.72rem;">
+                {% if failure_groups_capped %}based on latest {{ failure_groups_scanned }} of {{ failures }} failures{% else %}{{ failures }} failure{{ failures|pluralize }}{% endif %}
+            </span>
+        </div>
         <div class="card-body p-0">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
@@ -479,7 +550,10 @@
                     <tbody>
                         {% for eg in error_groups %}
                         <tr>
-                            <td><span style="font-weight: 600; font-size: 0.8rem; color: #1e293b; font-family: monospace; word-break: break-all;">{{ eg.exception }}</span></td>
+                            <td>
+                                <span style="font-weight: 600; font-size: 0.8rem; color: #1e293b; font-family: monospace; word-break: break-all;"{% if eg.full_exception %} title="{{ eg.full_exception }}"{% endif %}>{{ eg.exception }}</span>
+                                {% if eg.message %}<div class="text-muted" style="font-size: 0.72rem; word-break: break-word;">{{ eg.message|truncatechars:140 }}</div>{% endif %}
+                            </td>
                             <td class="text-end"><span class="fw-bold">{{ eg.count }}</span></td>
                             <td class="text-end">{{ eg.affected_tasks }}</td>
                             <td>{% if eg.latest_id %}<a href="{% url 'saladbar:result-detail' eg.latest_id %}" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size: 0.72rem;"><i class="fa-solid fa-eye"></i></a>{% endif %}</td>
@@ -491,20 +565,34 @@
         </div>
     </div>
     {% endif %}
-    {% if recent_failures %}
+    {% if recent_failure_groups %}
     <div class="card mb-4">
-        <div class="card-header d-flex align-items-center gap-2"><i class="fa-solid fa-clock-rotate-left" style="color: #94a3b8;"></i> Recent Failures</div>
+        <div class="card-header d-flex align-items-center gap-2">
+            <i class="fa-solid fa-clock-rotate-left" style="color: #94a3b8;"></i> Recent Failures
+            <span class="text-muted fw-normal ms-auto" style="font-size: 0.72rem;">grouped by task and exception</span>
+        </div>
         <div class="card-body p-0">
             <div class="table-responsive">
-                <table class="table table-hover align-middle mb-0 table-fixed">
-                    <thead><tr><th class="col-task">Task</th><th class="col-when">When</th><th class="col-error">Error</th><th class="col-action"></th></tr></thead>
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>Task</th><th>Exception / Message</th><th class="text-end">Count</th><th>Latest</th><th>First Seen</th><th></th></tr></thead>
                     <tbody>
-                        {% for f in recent_failures %}
+                        {% for f in recent_failure_groups %}
                         <tr>
-                            <td><a href="{% url 'saladbar:task-detail-by-name' f.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ f.task_name|truncatechars:60 }}</span></a></td>
-                            <td style="white-space: nowrap; font-size: 0.78rem; color: #64748b;">{{ f.date_done|timesince }} ago</td>
-                            <td><span class="error-text" title="{{ f.result|truncatechars:300 }}">{{ f.result|truncatechars:200 }}</span></td>
-                            <td><a href="{% url 'saladbar:result-detail' f.id %}" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size: 0.72rem;"><i class="fa-solid fa-eye"></i></a></td>
+                            <td>
+                                {% if f.task_name %}
+                                <a href="{% url 'saladbar:task-detail-by-name' f.task_name %}" class="text-decoration-none"><span class="task-name-short">{{ f.task_name|truncatechars:55 }}</span></a>
+                                {% else %}
+                                <span class="task-name-short" style="color: #64748b;">{{ f.display_task_name|truncatechars:55 }}</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                <span class="error-mono" style="font-size: 0.78rem; color: #7f1d1d;">{{ f.exception }}</span>
+                                {% if f.message %}<div class="text-muted" style="font-size: 0.72rem; word-break: break-word;">{{ f.message|truncatechars:120 }}</div>{% endif %}
+                            </td>
+                            <td class="text-end"><span class="badge bg-danger">× {{ f.count }}</span></td>
+                            <td style="white-space: nowrap; font-size: 0.76rem; color: #64748b;">{{ f.latest|timesince }} ago</td>
+                            <td style="white-space: nowrap; font-size: 0.76rem; color: #64748b;">{{ f.first|timesince }} ago</td>
+                            <td>{% if f.latest_id %}<a href="{% url 'saladbar:result-detail' f.latest_id %}" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size: 0.72rem;" title="View latest failure"><i class="fa-solid fa-eye"></i></a>{% endif %}</td>
                         </tr>
                         {% endfor %}
                     </tbody>
@@ -553,7 +641,36 @@
 <script src="{% static 'saladbar/js/chart.min.js' %}"></script>
 <script>
     {% if has_flow_data %}
+    const peakFailureIndex = {{ flow_peak_failure.index|default:"null" }};
+    const peakGapIndex = {{ flow_peak_gap.index|default:"null" }};
+    const peakMarkerPlugin = {
+        id: 'peakMarkers',
+        afterDatasetsDraw(chart) {
+            const { ctx, chartArea, scales } = chart;
+            if (!chartArea || !scales.x) return;
+            function drawLine(index, color, label) {
+                if (index === null || index === undefined) return;
+                const x = scales.x.getPixelForValue(index);
+                ctx.save();
+                ctx.strokeStyle = color;
+                ctx.setLineDash([4, 4]);
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(x, chartArea.top);
+                ctx.lineTo(x, chartArea.bottom);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = color;
+                ctx.font = '10px sans-serif';
+                ctx.fillText(label, Math.min(x + 4, chartArea.right - 64), chartArea.top + 10);
+                ctx.restore();
+            }
+            drawLine(peakFailureIndex, '#b91c1c', 'failure peak');
+            drawLine(peakGapIndex, '#6d28d9', 'largest gap');
+        },
+    };
     new Chart(document.getElementById('flowChart'), {
+        plugins: [peakMarkerPlugin],
         type: 'bar',
         data: {
             labels: {{ flow_labels|safe }},
@@ -581,6 +698,7 @@
             maintainAspectRatio: false,
             interaction: { mode: 'index', intersect: false },
             plugins: {
+                peakMarkers: { failureIndex: peakFailureIndex, gapIndex: peakGapIndex },
                 legend: { position: 'bottom', labels: { boxWidth: 12, padding: 14, font: { size: 11 }, usePointStyle: true } },
                 tooltip: { mode: 'index', intersect: false },
             },

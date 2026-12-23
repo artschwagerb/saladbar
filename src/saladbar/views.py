@@ -16,7 +16,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.core.paginator import Paginator
 from django.db.models import Count, F, Max, Q, Window
-from django.db.models.functions import RowNumber, TruncDate, TruncHour
+from django.db.models.functions import RowNumber, TruncDate, TruncHour, TruncMinute
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -146,6 +146,8 @@ def _get_redis_info():
             "connected": True,
             "version": info.get("redis_version", ""),
             "used_memory_human": info.get("used_memory_human", ""),
+            "used_memory_bytes": info.get("used_memory", 0),
+            "used_memory_peak_bytes": info.get("used_memory_peak", 0),
             "used_memory_peak_human": info.get("used_memory_peak_human", ""),
             "maxmemory_human": maxmemory_human,
             "memory_pct": memory_pct,
@@ -176,6 +178,11 @@ def _get_worker_info():
         active = inspector.active() or {}
         reserved = inspector.reserved() or {}
         stats = inspector.stats() or {}
+        try:
+            # Best-effort and shorter timeout so queue bindings don't slow the inspector.
+            active_queues = celery_app.control.inspect(timeout=0.5).active_queues() or {}
+        except Exception:
+            active_queues = {}
 
         workers = []
         for name in set(list(active.keys()) + list(stats.keys()) + list(ping.keys())):
@@ -195,6 +202,10 @@ def _get_worker_info():
                 "pool_type": pool.get("implementation", "").rsplit(".", 1)[-1] if isinstance(pool, dict) else "",
                 "prefetch_count": w_stats.get("prefetch_count", 0),
                 "total_tasks": w_stats.get("total", {}) if isinstance(w_stats.get("total"), dict) else {},
+                "queues": [
+                    q.get("name") for q in active_queues.get(name, [])
+                    if isinstance(q, dict) and q.get("name")
+                ],
                 "online": name in ping,
             })
         return workers
@@ -274,40 +285,178 @@ def _get_periodic_health(periodic_tasks, now, windows=None):
     return on_schedule, missed, never_run
 
 
+def _parse_failure_exception(failure):
+    """Return (exception type, message) from a Celery failure payload."""
+    raw = failure.get("traceback") or failure.get("result") or ""
+    raw = raw.strip() if isinstance(raw, str) else str(raw)
+    message = ""
+
+    # Celery's JSON result serialization stores {"exc_type", "exc_message"}.
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("exc_type"):
+            exc_type = str(payload["exc_type"])
+            exc_message = payload.get("exc_message")
+            if isinstance(exc_message, (list, tuple)):
+                exc_message = ": ".join(str(part) for part in exc_message)
+            message = str(exc_message)[:200] if exc_message else ""
+            return exc_type, message
+
+    exc_type = "Unknown Error"
+    lines = raw.splitlines() if raw else []
+    if lines:
+        last_line = lines[-1].strip()
+        match = re.match(r"^([\w.]+(?:Error|Exception|Warning|Timeout|Refused))", last_line)
+        if match:
+            exc_type = match.group(1)
+            rest = last_line[match.end():].lstrip(": ").strip()
+            message = rest[:200]
+        elif ":" in last_line:
+            head, _, tail = last_line.partition(":")
+            exc_type = head.strip() or "Unknown Error"
+            message = tail.strip()[:200]
+    return exc_type, message
+
+
+def _normalize_exception_name(exc_type):
+    """Use the short class name so equivalent exceptions group together."""
+    return exc_type.rsplit(".", 1)[-1] if "." in exc_type else exc_type
+
+
+def _failure_display_name(failure):
+    if failure.get("task_name"):
+        return failure["task_name"]
+    if failure.get("periodic_task_name"):
+        return failure["periodic_task_name"]
+    raw = failure.get("result") or ""
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        payload = None
+    if isinstance(payload, dict) and payload.get("exc_type") == "NotRegistered":
+        exc_message = payload.get("exc_message")
+        if isinstance(exc_message, (list, tuple)) and exc_message:
+            return str(exc_message[0])
+        if isinstance(exc_message, str):
+            return exc_message
+    return "Unknown task"
+
+
 def _get_error_groups(failures):
-    """Group failures by exception type parsed from traceback."""
-    groups = defaultdict(lambda: {"count": 0, "latest": None, "latest_id": None, "task_names": set()})
+    """Group failures by normalized exception type parsed from JSON or tracebacks."""
+    groups = defaultdict(lambda: {
+        "count": 0, "latest": None, "latest_id": None, "task_names": set(),
+        "message": "", "full_exceptions": set(),
+    })
     for f in failures:
-        tb = f.get("traceback") or f.get("result") or ""
-        # Parse exception class from last line of traceback
-        exc_type = "Unknown Error"
-        lines = tb.strip().splitlines() if tb else []
-        if lines:
-            last_line = lines[-1].strip()
-            # Match "ExceptionClass: message" or just "ExceptionClass"
-            match = re.match(r"^([\w.]+(?:Error|Exception|Warning|Timeout|Refused))", last_line)
-            if match:
-                exc_type = match.group(1)
-            elif ":" in last_line:
-                exc_type = last_line.split(":")[0].strip()
+        exc_type, message = _parse_failure_exception(f)
+        short_name = _normalize_exception_name(exc_type)
+        group = groups[short_name]
+        group["count"] += 1
+        group["full_exceptions"].add(exc_type)
+        task_label = _failure_display_name(f)
+        group["task_names"].add(task_label)
+        if not group["message"] and message:
+            group["message"] = message
+        if group["latest"] is None or (f.get("date_done") and f["date_done"] > group["latest"]):
+            group["latest"] = f.get("date_done")
+            group["latest_id"] = f.get("id")
 
-        groups[exc_type]["count"] += 1
-        groups[exc_type]["task_names"].add(f.get("task_name", ""))
-        if groups[exc_type]["latest"] is None or (f.get("date_done") and f["date_done"] > groups[exc_type]["latest"]):
-            groups[exc_type]["latest"] = f.get("date_done")
-            groups[exc_type]["latest_id"] = f.get("id")
-
-    # Convert sets to counts and sort
     result = []
     for exc_type, data in groups.items():
+        full = sorted(data["full_exceptions"])
         result.append({
             "exception": exc_type,
+            "full_exception": full[0] if len(full) == 1 and full[0] != exc_type else "",
+            "message": data["message"],
             "count": data["count"],
             "affected_tasks": len(data["task_names"]),
             "latest": data["latest"],
             "latest_id": data["latest_id"],
         })
     return sorted(result, key=lambda x: -x["count"])
+
+
+def _group_recent_failures(failures):
+    """Collapse repeated failures by task and exception."""
+    groups = {}
+    for f in failures:
+        exc_type, message = _parse_failure_exception(f)
+        short_name = _normalize_exception_name(exc_type)
+        display_name = f.get("display_task_name") or _failure_display_name(f)
+        key = (display_name, short_name)
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "display_task_name": display_name,
+                "task_name": f.get("task_name") or "",
+                "exception": short_name,
+                "message": message,
+                "count": 0,
+                "latest": f.get("date_done"),
+                "first": f.get("date_done"),
+                "latest_id": f.get("id"),
+            }
+            groups[key] = group
+        group["count"] += 1
+        if not group["message"] and message:
+            group["message"] = message
+        done = f.get("date_done")
+        if done and (group["latest"] is None or done > group["latest"]):
+            group["latest"] = done
+            group["latest_id"] = f.get("id")
+        if done and (group["first"] is None or done < group["first"]):
+            group["first"] = done
+    return sorted(groups.values(), key=lambda g: g["latest"] or timezone.now(), reverse=True)
+
+
+def _make_queue_resolver():
+    """Return a task_name -> queue resolver based on Celery routing/config."""
+    routing = getattr(settings, "CELERY_TASK_ROUTES", {})
+    try:
+        default_queue = get_celery_app().conf.task_default_queue or "celery"
+    except Exception:
+        default_queue = "celery"
+    cache = {}
+
+    def resolve(task_name):
+        if task_name in cache:
+            return cache[task_name]
+        queue = default_queue
+        for pattern, route in (routing or {}).items():
+            if fnmatch.fnmatch(task_name, pattern):
+                queue = route.get("queue", default_queue) if isinstance(route, dict) else default_queue
+                break
+        cache[task_name] = queue
+        return queue
+
+    return resolve
+
+
+def _filter_results_by_queue(qs, queue):
+    resolver = _make_queue_resolver()
+    task_names = [
+        name for name in qs.exclude(task_name__isnull=True).exclude(task_name="")
+        .values_list("task_name", flat=True).distinct()
+        if resolver(name) == queue
+    ]
+    return qs.filter(task_name__in=task_names)
+
+
+def _format_age(delta):
+    seconds = max(0, int(delta.total_seconds()))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours}h"
+    return f"{hours // 24}d"
 
 
 def _as_timezone(tz):
@@ -446,12 +595,40 @@ def _parse_cron_field(field, max_val):
 
 
 DASHBOARD_RANGES = {
-    "1h": {"hours": 1, "bucket": "hour", "label": "Last 1 hour", "short": "1h"},
-    "6h": {"hours": 6, "bucket": "hour", "label": "Last 6 hours", "short": "6h"},
-    "24h": {"hours": 24, "bucket": "hour", "label": "Last 24 hours", "short": "24h"},
-    "7d": {"hours": 168, "bucket": "day", "label": "Last 7 days", "short": "7d"},
+    "1h": {"hours": 1, "bucket": "minute", "buckets": 60, "label": "Last 1 hour", "short": "1h"},
+    "6h": {"hours": 6, "bucket": "hour", "buckets": 6, "label": "Last 6 hours", "short": "6h"},
+    "24h": {"hours": 24, "bucket": "hour", "buckets": 24, "label": "Last 24 hours", "short": "24h"},
+    "7d": {"hours": 168, "bucket": "day", "buckets": 7, "label": "Last 7 days", "short": "7d"},
 }
+
+
+def _range_start(now, conf):
+    """Align the window start to the current bucket so chart labels are unique."""
+    local = timezone.localtime(now)
+    if conf["bucket"] == "minute":
+        current = local.replace(second=0, microsecond=0)
+        return current - timedelta(minutes=conf["buckets"] - 1)
+    if conf["bucket"] == "hour":
+        current = local.replace(minute=0, second=0, microsecond=0)
+        return current - timedelta(hours=conf["buckets"] - 1)
+    current = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return current - timedelta(days=conf["buckets"] - 1)
+
+
+def _format_seconds(value):
+    if value is None:
+        return "—"
+    if value == 0:
+        return "0s"
+    if value < 0.1:
+        return "<0.1s"
+    if value < 60:
+        return f"{value:.1f}s"
+    minutes, seconds = divmod(value, 60)
+    return f"{int(minutes)}m {seconds:.1f}s"
 DASHBOARD_SORTS = ("runs", "failures", "avg_runtime", "retries", "name")
+DASHBOARD_PRESETS = ("all", "failing", "slow", "retrying", "schedule", "adhoc")
+DASHBOARD_SLOW_SECONDS = 60
 
 
 def _task_schedule_status(task, window, now):
@@ -510,11 +687,20 @@ def dashboard(request):
     if sort_key not in DASHBOARD_SORTS:
         sort_key = "runs"
     filter_task = request.GET.get("task", "").strip()
-    start = now - timedelta(hours=range_conf["hours"])
+    filter_queue = request.GET.get("queue", "").strip()
+    filter_worker = request.GET.get("worker", "").strip()
+    preset_key = request.GET.get("preset", "all")
+    if preset_key not in DASHBOARD_PRESETS:
+        preset_key = "all"
+    start = _range_start(now, range_conf)
 
     def task_scope(qs):
         if filter_task:
             qs = qs.filter(task_name__icontains=filter_task)
+        if filter_worker:
+            qs = qs.filter(worker__icontains=filter_worker)
+        if filter_queue:
+            qs = _filter_results_by_queue(qs, filter_queue)
         return qs
 
     results_qs = task_scope(TaskResult.objects.filter(date_done__gte=start))
@@ -582,23 +768,7 @@ def dashboard(request):
     )
     prior_throughput = round(prior_1h.count() / 60, 1)
 
-    queue_routing = getattr(settings, "CELERY_TASK_ROUTES", {})
-    try:
-        default_queue = get_celery_app().conf.task_default_queue or "celery"
-    except Exception:
-        default_queue = "celery"
-    _queue_cache = {}
-
-    def _resolve_queue(task_name):
-        if task_name in _queue_cache:
-            return _queue_cache[task_name]
-        for pattern, route in queue_routing.items():
-            if fnmatch.fnmatch(task_name, pattern):
-                q = route.get("queue", default_queue) if isinstance(route, dict) else default_queue
-                _queue_cache[task_name] = q
-                return q
-        _queue_cache[task_name] = default_queue
-        return default_queue
+    resolve_queue = _make_queue_resolver()
 
     periodic_tasks = list(
         PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked")
@@ -613,10 +783,14 @@ def dashboard(request):
     )
     schedule_info = {}
     periodic_by_task = {}
+    status_tasks = defaultdict(list)
     for task in periodic_tasks:
         window = windows[task.pk]
+        status = _task_schedule_status(task, window, now)
+        if status:
+            status_tasks[status].append(task)
         schedule_info[task.pk] = {
-            "status": _task_schedule_status(task, window, now),
+            "status": status,
             "next_due": window.due if window else None,
         }
         periodic_by_task.setdefault(task.task, task)
@@ -660,6 +834,7 @@ def dashboard(request):
             trend = "new"
         periodic = periodic_by_task.get(name)
         sched = schedule_info.get(periodic.pk) if periodic else None
+        next_due = sched["next_due"] if sched else None
         task_rows.append({
             "task_name": name,
             "runs": runs,
@@ -669,14 +844,33 @@ def dashboard(request):
             "failure_rate": failure_rate_row,
             "retry_rate": retry_rate_row,
             "avg_runtime": avg_s,
+            "avg_runtime_display": _format_seconds(avg_s),
             "last_failure": row["last_failure"],
             "trend": trend,
-            "queue": _resolve_queue(name),
+            "queue": resolve_queue(name),
             "periodic_pk": periodic.pk if periodic else None,
             "periodic_name": periodic.name if periodic else None,
             "schedule_status": sched["status"] if sched else None,
-            "next_due": sched["next_due"] if sched else None,
+            "next_due": next_due,
+            "next_due_overdue": bool(next_due and next_due <= now),
         })
+
+    if preset_key == "failing":
+        task_rows = [r for r in task_rows if r["failures"] > 0]
+    elif preset_key == "slow":
+        task_rows = [
+            r for r in task_rows
+            if r["avg_runtime"] is not None and r["avg_runtime"] >= DASHBOARD_SLOW_SECONDS
+        ]
+    elif preset_key == "retrying":
+        task_rows = [r for r in task_rows if r["retries"] > 0]
+    elif preset_key == "schedule":
+        task_rows = [
+            r for r in task_rows
+            if r["schedule_status"] in ("missed", "stale", "never_run")
+        ]
+    elif preset_key == "adhoc":
+        task_rows = [r for r in task_rows if not r["periodic_pk"]]
 
     if sort_key == "failures":
         task_rows.sort(key=lambda r: (-r["failures"], -r["failure_rate"], -r["runs"], r["task_name"]))
@@ -701,7 +895,7 @@ def dashboard(request):
     )[:get_max_result_records()]:
         if not name:
             continue
-        queue = _resolve_queue(name)
+        queue = resolve_queue(name)
         queue_stats[queue]["total"] += 1
         if status == "SUCCESS":
             queue_stats[queue]["success"] += 1
@@ -720,10 +914,21 @@ def dashboard(request):
             "failure": q_data["failure"],
             "success_rate": round(q_data["success"] / q_data["total"] * 100, 1) if q_data["total"] else 0,
             "avg_runtime": round(sum(rt) / len(rt), 1) if rt else 0,
+            "avg_runtime_display": _format_seconds(round(sum(rt) / len(rt), 1) if rt else 0),
         })
 
     workers, redis_info = _get_infra_cached()
     active_tasks, reserved_tasks = _get_in_flight_tasks(workers)
+    if filter_worker:
+        worker_needle = filter_worker.lower()
+        active_tasks = [
+            t for t in active_tasks
+            if worker_needle in (t.get("worker_name") or "").lower()
+        ]
+        reserved_tasks = [
+            t for t in reserved_tasks
+            if worker_needle in (t.get("worker_name") or "").lower()
+        ]
 
     long_running_multiplier = get_long_running_multiplier()
     for t in active_tasks:
@@ -751,68 +956,112 @@ def dashboard(request):
     live_queues = []
     for name in sorted(set(queue_by_name) | set(queue_lengths)):
         q = queue_by_name.get(name)
+        depth = queue_lengths.get(name, 0)
+        active_count = queue_active.get(name, 0)
         live_queues.append({
             "name": name,
-            "depth": queue_lengths.get(name, 0),
-            "active_count": queue_active.get(name, 0),
+            "depth": depth,
+            "active_count": active_count,
+            "idle_backlog": depth > 0 and active_count == 0,
             "total": q["total"] if q else 0,
             "success_rate": q["success_rate"] if q else 0,
             "avg_runtime": q["avg_runtime"] if q else 0,
+            "avg_runtime_display": q["avg_runtime_display"] if q else "—",
             "failures": q["failure"] if q else 0,
         })
 
-    bucket_expr = (
-        TruncHour("date_done", tzinfo=current_tz)
-        if range_conf["bucket"] == "hour" else TruncDate("date_done", tzinfo=current_tz)
-    )
+    bucket = range_conf["bucket"]
+
+    def trunc_expr(field):
+        if bucket == "minute":
+            return TruncMinute(field, tzinfo=current_tz)
+        if bucket == "hour":
+            return TruncHour(field, tzinfo=current_tz)
+        return TruncDate(field, tzinfo=current_tz)
+
     flow_rows = {
         row["bucket"]: row
-        for row in results_qs.annotate(bucket=bucket_expr).values("bucket").annotate(
+        for row in results_qs.annotate(bucket=trunc_expr("date_done")).values("bucket").annotate(
             successes=Count("id", filter=Q(status="SUCCESS")),
             failures=Count("id", filter=Q(status="FAILURE")),
             retries=Count("id", filter=Q(status="RETRY")),
         ).order_by("bucket")
     }
-    created_qs = TaskResult.objects.filter(date_created__gte=start, date_created__lte=now)
-    if filter_task:
-        created_qs = created_qs.filter(task_name__icontains=filter_task)
-    created_bucket = (
-        TruncHour("date_created", tzinfo=current_tz)
-        if range_conf["bucket"] == "hour" else TruncDate("date_created", tzinfo=current_tz)
+    created_qs = task_scope(
+        TaskResult.objects.filter(date_created__gte=start, date_created__lte=now)
     )
     created_rows = {
         row["bucket"]: row["created"]
-        for row in created_qs.annotate(bucket=created_bucket).values("bucket")
+        for row in created_qs.annotate(bucket=trunc_expr("date_created")).values("bucket")
         .annotate(created=Count("id")).order_by("bucket")
     }
     flow_buckets = sorted(set(flow_rows) | set(created_rows))
     flow_labels, flow_success, flow_failure, flow_retries, flow_created = [], [], [], [], []
-    for bucket in flow_buckets:
-        row = flow_rows.get(bucket, {})
-        if range_conf["bucket"] == "hour":
-            flow_labels.append(timezone.localtime(bucket).strftime("%H:%M"))
+    flow_table_rows = []
+    for flow_bucket in flow_buckets:
+        row = flow_rows.get(flow_bucket, {})
+        if bucket == "day":
+            label = flow_bucket.strftime("%b %d")
         else:
-            flow_labels.append(bucket.strftime("%b %d"))
-        flow_success.append(row.get("successes", 0))
-        flow_failure.append(row.get("failures", 0))
-        flow_retries.append(row.get("retries", 0))
-        flow_created.append(created_rows.get(bucket, 0))
+            label = timezone.localtime(flow_bucket).strftime("%H:%M")
+        success_count = row.get("successes", 0)
+        failure_count = row.get("failures", 0)
+        retry_count = row.get("retries", 0)
+        created_count = created_rows.get(flow_bucket, 0)
+        flow_labels.append(label)
+        flow_success.append(success_count)
+        flow_failure.append(failure_count)
+        flow_retries.append(retry_count)
+        flow_created.append(created_count)
+        flow_table_rows.append({
+            "label": label,
+            "successes": success_count,
+            "failures": failure_count,
+            "retries": retry_count,
+            "created": created_count,
+            "net_gap": created_count - (success_count + failure_count + retry_count),
+        })
     has_flow_data = bool(flow_labels)
     flow_partial = False
     if flow_buckets:
         now_local = timezone.localtime(now)
-        if range_conf["bucket"] == "hour":
+        if bucket == "minute":
+            current_bucket = now_local.replace(second=0, microsecond=0)
+        elif bucket == "hour":
             current_bucket = now_local.replace(minute=0, second=0, microsecond=0)
         else:
             current_bucket = now_local.date()
         flow_partial = flow_buckets[-1] == current_bucket
+    flow_peak_failure = None
+    if flow_failure and max(flow_failure) > 0:
+        idx = max(range(len(flow_failure)), key=lambda i: flow_failure[i])
+        flow_peak_failure = {
+            "index": idx,
+            "label": flow_labels[idx],
+            "value": flow_failure[idx],
+        }
+    flow_peak_gap = None
+    if flow_table_rows:
+        idx = max(range(len(flow_table_rows)), key=lambda i: flow_table_rows[i]["net_gap"])
+        if flow_table_rows[idx]["net_gap"] > 0:
+            flow_peak_gap = {
+                "index": idx,
+                "label": flow_labels[idx],
+                "value": flow_table_rows[idx]["net_gap"],
+            }
 
+    failure_limit = get_max_result_records()
     recent_failure_qs = list(
-        results_qs.filter(status="FAILURE").order_by("-date_done")[:100]
-        .values("id", "task_name", "date_done", "result", "traceback")
+        results_qs.filter(status="FAILURE").order_by("-date_done")[:failure_limit]
+        .values("id", "task_name", "periodic_task_name", "date_done", "result", "traceback")
     )
+    failure_groups_capped = failures > len(recent_failure_qs)
+
+    for failure in recent_failure_qs:
+        failure["display_task_name"] = _failure_display_name(failure)
     error_groups = _get_error_groups(recent_failure_qs)
     recent_failures = recent_failure_qs[:10]
+    recent_failure_groups = _group_recent_failures(recent_failure_qs)[:12]
 
     logs_url = reverse("saladbar:result-list")
 
@@ -820,34 +1069,38 @@ def dashboard(request):
         params = {}
         if filter_task:
             params["task_name"] = filter_task
+        if filter_queue:
+            params["queue"] = filter_queue
+        if filter_worker:
+            params["worker"] = filter_worker
         params.update({k: v for k, v in extra.items() if v is not None and v != ""})
         return logs_url + ("?" + urlencode(params) if params else "")
 
     attention_items = []
-    if stale_tasks:
-        detail = ", ".join(
-            f"{s['task'].name} ({s['reason'].lower()})" for s in stale_tasks[:3]
-        )
-        if len(stale_tasks) > 3:
-            detail += f" +{len(stale_tasks) - 3} more"
+    schedule_labels = {
+        "stale": ("danger", "stale"),
+        "missed": ("warning", "missed a window"),
+        "never_run": ("warning", "never ran and are overdue"),
+    }
+    for status_key, (severity, label) in schedule_labels.items():
+        tasks_for_status = status_tasks.get(status_key, [])
+        if not tasks_for_status:
+            continue
+        detail = ", ".join(task.name for task in tasks_for_status[:3])
+        if len(tasks_for_status) > 3:
+            detail += f" +{len(tasks_for_status) - 3} more"
+        overdue_ages = [
+            (now - windows[task.pk].due)
+            for task in tasks_for_status
+            if windows.get(task.pk) and windows[task.pk].due <= now
+        ]
+        if overdue_ages:
+            detail += f" · max overdue {_format_age(max(overdue_ages))}"
+        count = len(tasks_for_status)
         attention_items.append({
-            "severity": "danger",
-            "title": f"{len(stale_tasks)} periodic task{'' if len(stale_tasks) == 1 else 's'} stale",
+            "severity": severity,
+            "title": f"{count} periodic task{'' if count == 1 else 's'} {label}",
             "detail": detail,
-            "url": reverse("saladbar:task-list"),
-        })
-    if periodic_missed:
-        attention_items.append({
-            "severity": "warning",
-            "title": f"{periodic_missed} periodic task{'' if periodic_missed == 1 else 's'} missed a window",
-            "detail": "Check schedule health and next due times.",
-            "url": reverse("saladbar:task-list"),
-        })
-    if periodic_never_run:
-        attention_items.append({
-            "severity": "warning",
-            "title": f"{periodic_never_run} periodic task{'' if periodic_never_run == 1 else 's'} never ran and are overdue",
-            "detail": "New tasks that have not dispatched within their first window.",
             "url": reverse("saladbar:task-list"),
         })
     if failures:
@@ -871,10 +1124,20 @@ def dashboard(request):
         })
     if redis_info.get("connected") and redis_info.get("total_queued"):
         queued = redis_info["total_queued"]
+        idle_queues = [q for q in live_queues if q["idle_backlog"]]
+        detail = ", ".join(f"{k}: {v}" for k, v in queue_lengths.items())
+        if idle_queues:
+            idle_parts = []
+            for q in idle_queues:
+                part = q["name"]
+                if q["total"] == 0:
+                    part += " (0 executions in range)"
+                idle_parts.append(part)
+            detail += " — no in-flight tasks on " + ", ".join(idle_parts)
         attention_items.append({
-            "severity": "danger" if queued > 100 else "warning",
+            "severity": "danger" if (queued > 100 or idle_queues) else "warning",
             "title": f"{queued} message{'' if queued == 1 else 's'} queued in broker",
-            "detail": ", ".join(f"{k}: {v}" for k, v in queue_lengths.items()),
+            "detail": detail,
             "url": "#live-ops",
         })
     long_running_active = [t for t in active_tasks if t.get("long_running")]
@@ -893,15 +1156,39 @@ def dashboard(request):
             row["detail_url"] = logs_link(task_name=row["task_name"])
 
     date_from = timezone.localtime(start).date().isoformat()
+    start_local = timezone.localtime(start)
     context = _ctx({
         "range_key": range_key,
         "range_label": range_conf["label"],
         "range_bucket": range_conf["bucket"],
+        "range_window_label": f"{start_local.strftime('%b %d %H:%M')} – now",
+        "range_note": (
+            f"{range_conf['label']} uses {range_conf['buckets']} aligned {range_conf['bucket']} "
+            f"buckets ending at the current {range_conf['bucket']}: "
+            f"{start_local.strftime('%b %d %H:%M')} – now."
+        ),
         "range_tabs": [
             {"key": key, "short": conf["short"], "label": conf["label"]}
             for key, conf in DASHBOARD_RANGES.items()
         ],
         "filter_task": filter_task,
+        "filter_queue": filter_queue,
+        "filter_worker": filter_worker,
+        "preset_key": preset_key,
+        "preset_options": [
+            ("all", "All"),
+            ("failing", "Failing"),
+            ("slow", f"Slow (≥{DASHBOARD_SLOW_SECONDS}s)"),
+            ("retrying", "Retrying"),
+            ("schedule", "Schedule issues"),
+            ("adhoc", "Ad-hoc"),
+        ],
+        "prior_total": prior_total,
+        "prior_success_rate": prior_success_rate,
+        "prior_failures": prior_stats["failures"],
+        "prior_retries": prior_stats["retries"],
+        "prior_avg_runtime": prior_avg_runtime,
+        "prior_throughput": prior_throughput,
         "sort_key": sort_key,
         "sort_options": [
             ("runs", "Runs"),
@@ -944,10 +1231,17 @@ def dashboard(request):
         "flow_failure": json.dumps(flow_failure),
         "flow_retries": json.dumps(flow_retries),
         "flow_created": json.dumps(flow_created),
+        "flow_table_rows": flow_table_rows,
+        "flow_peak_failure": flow_peak_failure,
+        "flow_peak_gap": flow_peak_gap,
         "has_flow_data": has_flow_data,
         "flow_partial": flow_partial,
         "error_groups": error_groups,
         "recent_failures": recent_failures,
+        "recent_failure_groups": recent_failure_groups,
+        "failure_groups_capped": failure_groups_capped,
+        "failure_groups_scanned": len(recent_failure_qs),
+        "failure_limit": failure_limit,
         "workers": workers,
         "active_tasks": active_tasks,
         "reserved_tasks": reserved_tasks,
@@ -1104,6 +1398,7 @@ def _render_task_detail(request, task):
 
     window = schedule_window(task, now)
     next_due = window.due if window else None
+    next_due_overdue = bool(next_due and next_due <= now)
     task_health = _task_schedule_status(task, window, now)
 
     return render(request, "saladbar/task_detail.html", _ctx({
@@ -1116,6 +1411,7 @@ def _render_task_detail(request, task):
         "failure_count": failure_count,
         "retry_count": retry_count,
         "next_due": next_due,
+        "next_due_overdue": next_due_overdue,
         "task_health": task_health,
         "runtime_chart_labels": json.dumps(runtime_chart_labels),
         "runtime_chart_data": json.dumps(runtime_chart_data),
@@ -1190,6 +1486,8 @@ def result_list(request):
     filter_task_name = request.GET.get("task_name", "")
     filter_date_from = request.GET.get("date_from", "")
     filter_date_to = request.GET.get("date_to", "")
+    filter_queue = request.GET.get("queue", "").strip()
+    filter_worker = request.GET.get("worker", "").strip()
 
     def day_start(day):
         naive = datetime.combine(day, time.min)
@@ -1201,6 +1499,10 @@ def result_list(request):
         qs = qs.filter(status=filter_status)
     if filter_task_name:
         qs = qs.filter(task_name__icontains=filter_task_name)
+    if filter_worker:
+        qs = qs.filter(worker__icontains=filter_worker)
+    if filter_queue:
+        qs = _filter_results_by_queue(qs, filter_queue)
     if filter_date_from:
         date_from = parse_date(filter_date_from)
         if date_from:
@@ -1213,13 +1515,27 @@ def result_list(request):
 
     page = Paginator(qs, 50).get_page(request.GET.get("page"))
 
+    dashboard_params = {}
+    if filter_task_name:
+        dashboard_params["task"] = filter_task_name
+    if filter_queue:
+        dashboard_params["queue"] = filter_queue
+    if filter_worker:
+        dashboard_params["worker"] = filter_worker
+    dashboard_url = reverse("saladbar:dashboard")
+    if dashboard_params:
+        dashboard_url += "?" + urlencode(dashboard_params)
+
     return render(request, "saladbar/result_list.html", _ctx({
         "results": page.object_list,
+        "dashboard_url": dashboard_url,
         **_pagination_context(request, page),
         "filter_status": filter_status,
         "filter_task_name": filter_task_name,
         "filter_date_from": filter_date_from,
         "filter_date_to": filter_date_to,
+        "filter_queue": filter_queue,
+        "filter_worker": filter_worker,
     }))
 
 
@@ -1317,7 +1633,11 @@ def prometheus_metrics(request):
         .values("status")
         .annotate(count=Count("id"))
     )
-    lines.append("# HELP saladbar_tasks_total Total tasks in the last 24h by status")
+    lines.append("# HELP saladbar_task_results_24h Task results in the last 24h by status")
+    lines.append("# TYPE saladbar_task_results_24h gauge")
+    for row in status_counts:
+        lines.append(f'saladbar_task_results_24h{{status="{row["status"]}"}} {row["count"]}')
+    lines.append("# HELP saladbar_tasks_total Deprecated alias for saladbar_task_results_24h")
     lines.append("# TYPE saladbar_tasks_total gauge")
     for row in status_counts:
         lines.append(f'saladbar_tasks_total{{status="{row["status"]}"}} {row["count"]}')
@@ -1382,12 +1702,15 @@ def prometheus_metrics(request):
     if redis_info.get("connected"):
         lines.append("# HELP saladbar_redis_memory_bytes Redis used memory in bytes")
         lines.append("# TYPE saladbar_redis_memory_bytes gauge")
-        # Parse human-readable memory back; use raw used_memory if available from info
-        # Re-fetch from the cached redis_info — the raw used_memory isn't stored,
-        # but we can get it by parsing the human string or re-querying.
-        # For simplicity, expose the human-readable value as an info metric.
-        used_mem = redis_info.get("used_memory_human", "0")
-        lines.append(f'saladbar_redis_used_memory_human{{value="{used_mem}"}} 1')
+        lines.append(f'saladbar_redis_memory_bytes {redis_info.get("used_memory_bytes", 0)}')
+
+        lines.append("# HELP saladbar_redis_memory_peak_bytes Redis peak used memory in bytes")
+        lines.append("# TYPE saladbar_redis_memory_peak_bytes gauge")
+        lines.append(f'saladbar_redis_memory_peak_bytes {redis_info.get("used_memory_peak_bytes", 0)}')
+
+        lines.append("# HELP saladbar_redis_evicted_keys Keys evicted due to memory limit")
+        lines.append("# TYPE saladbar_redis_evicted_keys gauge")
+        lines.append(f'saladbar_redis_evicted_keys {redis_info.get("evicted_keys", 0)}')
 
         lines.append("# HELP saladbar_redis_connected_clients Number of connected Redis clients")
         lines.append("# TYPE saladbar_redis_connected_clients gauge")
