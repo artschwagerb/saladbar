@@ -79,6 +79,19 @@
         padding: 1rem 1.25rem;
         border: 1px solid #e2e8f0;
     }
+    /* Today's schedule timeline */
+    .timeline-grid { display: flex; position: relative; border-bottom: 2px solid #e2e8f0; }
+    .timeline-hour { flex: 1; min-width: 0; border-right: 1px solid #f1f5f9; position: relative; min-height: 100px; }
+    .timeline-hour:hover { background: #f8fafc; }
+    .timeline-hour-now { background: rgba(59,130,246,0.06); }
+    .timeline-hour-now .timeline-hour-header { background: #3b82f6; color: #fff; }
+    .timeline-hour-header { font-size: 0.62rem; color: #94a3b8; text-align: center; padding: 2px 0; border-bottom: 1px solid #f1f5f9; background: #fafbfc; font-weight: 600; }
+    .timeline-tasks { padding: 3px 1px; display: flex; flex-direction: column; gap: 2px; }
+    .timeline-task-box { display: block; height: 16px; border-radius: 4px; background: linear-gradient(135deg, #dbeafe, #bfdbfe); border: 1px solid #93c5fd; cursor: pointer; transition: all 0.15s; }
+    .timeline-task-box:hover { background: linear-gradient(135deg, #bfdbfe, #93c5fd); border-color: #3b82f6; }
+    .timeline-task-collapsed { background: linear-gradient(135deg, #ede9fe, #ddd6fe); border-color: #a78bfa; display: flex; align-items: center; justify-content: center; }
+    .timeline-task-collapsed .collapsed-label { font-size: 0.5rem; color: #6d28d9; font-weight: 700; line-height: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .timeline-card summary { cursor: pointer; padding: 0.65rem 1rem; font-size: 0.8rem; color: #475569; font-weight: 600; }
 </style>
 {% endblock css %}
 
@@ -135,6 +148,43 @@
             </div>
         </div>
     </form>
+
+    <!-- Today's Schedule Timeline -->
+    <details class="card mb-4 timeline-card">
+        <summary>
+            <i class="fa-solid fa-calendar-days me-1" style="color: #3b82f6;"></i> Today's Schedule Timeline
+            <span class="text-muted fw-normal ms-1" style="font-size: 0.75rem;">{{ schedule_execution_count }} scheduled execution{{ schedule_execution_count|pluralize }} ({{ display_timezone }})</span>
+        </summary>
+        <div class="card-body" style="overflow-x: auto;">
+            {% if schedule_timeline %}
+            <div class="timeline-grid">
+                {% for h in timeline_hours %}
+                <div class="timeline-hour {% if h.hour == current_hour %}timeline-hour-now{% endif %}">
+                    <div class="timeline-hour-header">{{ h.label }}</div>
+                    <div class="timeline-tasks">
+                        {% for t in h.tasks %}
+                        {% if t.collapsed %}
+                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box timeline-task-collapsed text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.freq_label }}">
+                            <span class="collapsed-label">{{ t.freq_label }}</span>
+                        </a>
+                        {% else %}
+                        <a href="{% url 'saladbar:task-detail' t.pk %}" class="timeline-task-box text-decoration-none" data-bs-toggle="tooltip" data-bs-html="true" title="<strong>{{ t.name }}</strong><br>{{ t.hour|stringformat:'02d' }}:{{ t.minute|stringformat:'02d' }} {{ display_timezone }}"></a>
+                        {% endif %}
+                        {% endfor %}
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            <div class="mt-2 d-flex gap-3" style="font-size: 0.75rem; color: #64748b;">
+                <span><i class="fa-solid fa-square" style="color: #bfdbfe; font-size: 0.6rem;"></i> Scheduled task</span>
+                <span><i class="fa-solid fa-square" style="color: #ddd6fe; font-size: 0.6rem;"></i> High-frequency task</span>
+                <span><i class="fa-solid fa-square" style="color: #3b82f6; font-size: 0.6rem;"></i> Current hour</span>
+            </div>
+            {% else %}
+            <p class="text-muted mb-0" style="font-size: 0.82rem;">No crontab tasks scheduled for today.</p>
+            {% endif %}
+        </div>
+    </details>
 
     <div class="card">
         <div class="card-body p-0">

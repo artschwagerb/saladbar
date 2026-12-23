@@ -97,20 +97,15 @@ Assign these to users or groups via the Django admin.
 
 ### Dashboard
 
-- Real-time worker status and pool utilization
-- 24h/7d task volume charts (with empty-state handling)
-- Periodic task health tracking (on-schedule / missed / never-run)
-- 24-hour schedule timeline visualization
-- Queue depth and throughput monitoring
-- Redis broker info (memory, clients, hit rate, evictions)
-- Currently running task monitoring with live elapsed runtime, average runtime comparison, and long-running detection
-- Error grouping by exception type
-- Task retry tracking with per-task retry counts
-- Top tasks by volume with trend indicators
-- Slowest tasks by average runtime
-- Per-queue statistics
-- Stale task detection
-- Auto-refresh with countdown timer
+- Shared time-range selector (`1h` / `6h` / `24h` / `7d`) and task-name filter across stats, charts, task table, and failures
+- Needs Attention strip for stale/missed schedules, failures, retries, broker backlog, and long-running tasks
+- KPI cards with prior-period deltas and drill-down links to filtered logs
+- Live Operations combining worker status/pool utilization, per-queue depth/in-flight/completed stats, and currently running tasks with live elapsed time, average runtime comparison, and long-running detection
+- Single task-flow chart with success/failure/retry bars and created-task trend; partial current bucket is labeled
+- Consolidated Task Performance & Health table with queue, schedule health, next due, runs, failures, retries, avg runtime, trend, and last failure
+- Error grouping by exception type with recent failures scoped to the selected range
+- Collapsible Redis broker info (memory, clients, hit rate, evictions)
+- Auto-refresh with countdown timer and manual refresh
 
 Schedule health uses the actual Beat schedule, including weekday/month restrictions,
 the crontab timezone, intervals, solar events, and clocked tasks. It measures the
@@ -133,6 +128,7 @@ schedules are logged and excluded from health counts.
 
 - Server-side filtering by enabled/disabled status, schedule type, and name search
 - 50 tasks per page, with filters preserved in pagination links
+- Collapsible Today's Schedule Timeline (moved from the dashboard)
 - Run history visualization using only the ten latest results per task on the current page
 - One-click task execution for users with `can_manage_saladbar`
 
