@@ -1,4 +1,3 @@
-from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
@@ -8,9 +7,7 @@ import saladbar.views as views_module
 from saladbar.views import (
     _expand_crontab,
     _get_error_groups,
-    _get_expected_interval,
     _get_redis_client,
-    _get_stale_tasks,
     _parse_cron_field,
     _parse_schedule_timeline,
 )
@@ -127,54 +124,6 @@ class ExpandCrontabTests(TestCase):
         self.assertEqual(minutes, _parse_cron_field("15,45", 60))
 
 
-class GetExpectedIntervalTests(TestCase):
-    def test_interval_minutes(self):
-        task = MagicMock()
-        task.interval = MagicMock()
-        task.interval.every = 5
-        task.interval.period = "minutes"
-        task.crontab = None
-        self.assertEqual(_get_expected_interval(task), 300)
-
-    def test_interval_hours(self):
-        task = MagicMock()
-        task.interval = MagicMock()
-        task.interval.every = 1
-        task.interval.period = "hours"
-        task.crontab = None
-        self.assertEqual(_get_expected_interval(task), 3600)
-
-    def test_crontab_every_5_min(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = MagicMock()
-        task.crontab.minute = "*/5"
-        task.crontab.hour = "*"
-        self.assertEqual(_get_expected_interval(task), 300)
-
-    def test_crontab_hourly(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = MagicMock()
-        task.crontab.minute = "0"
-        task.crontab.hour = "*"
-        self.assertEqual(_get_expected_interval(task), 3600)
-
-    def test_crontab_once_daily(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = MagicMock()
-        task.crontab.minute = "0"
-        task.crontab.hour = "3"
-        self.assertEqual(_get_expected_interval(task), 86400)
-
-    def test_no_schedule(self):
-        task = MagicMock()
-        task.interval = None
-        task.crontab = None
-        self.assertIsNone(_get_expected_interval(task))
-
-
 class GetErrorGroupsTests(TestCase):
     def test_groups_by_exception_type(self):
         failures = [
@@ -197,54 +146,6 @@ class GetErrorGroupsTests(TestCase):
         groups = _get_error_groups(failures)
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0]["exception"], "Unknown Error")
-
-
-class GetStaleTasksTests(TestCase):
-    def test_overdue_task(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = True
-        task.last_run_at = now - timedelta(hours=3)
-        task.interval = MagicMock()
-        task.interval.every = 1
-        task.interval.period = "hours"
-        task.crontab = None
-        task.date_changed = now - timedelta(days=2)
-
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 1)
-        self.assertEqual(stale[0]["reason"], "Overdue")
-
-    def test_on_schedule_task(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = True
-        task.last_run_at = now - timedelta(minutes=30)
-        task.interval = MagicMock()
-        task.interval.every = 1
-        task.interval.period = "hours"
-        task.crontab = None
-
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 0)
-
-    def test_disabled_task_ignored(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = False
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 0)
-
-    def test_never_run_old_task(self):
-        now = timezone.now()
-        task = MagicMock()
-        task.enabled = True
-        task.last_run_at = None
-        task.date_changed = now - timedelta(days=2)
-
-        stale = _get_stale_tasks([task], now)
-        self.assertEqual(len(stale), 1)
-        self.assertEqual(stale[0]["reason"], "Never executed")
 
 
 class ParseScheduleTimelineTests(TestCase):

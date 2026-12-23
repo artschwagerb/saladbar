@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Calculate periodic task health from Beat schedule objects, including calendar restrictions, timezones, solar events, and clocked tasks, without a fixed 24-hour cutoff.
+- Preserve the configured Celery app and periodic task delivery options when running tasks manually.
+- Show manual run controls only to users with task management permission.
+
+### Changed
+- Paginate periodic tasks and task results at 50 rows per page while preserving filters.
+- Fetch at most ten history entries per task on the visible page using a database window query; omit large result payloads from list queries.
+
 ## [0.1.0] - 2026-04-05
 
 ### Added

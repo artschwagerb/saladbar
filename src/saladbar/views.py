@@ -7,13 +7,14 @@ from collections import defaultdict
 from datetime import timedelta
 
 import redis
-from celery import signature
 from celery.result import AsyncResult
+from celery.utils.time import maybe_make_aware
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
-from django.db.models import Count, Q
-from django.db.models.functions import TruncDate, TruncHour
+from django.core.paginator import Paginator
+from django.db.models import Count, F, Q, Window
+from django.db.models.functions import RowNumber, TruncDate, TruncHour
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -37,6 +38,7 @@ from .conf import (
     get_stale_multiplier,
     get_task_history_limit,
 )
+from .schedules import schedule_window
 
 # In-memory cache for expensive Celery inspector + Redis calls
 _infra_cache = {"data": None, "ts": 0}
@@ -54,6 +56,22 @@ def _ctx(extra=None):
     if extra:
         ctx.update(extra)
     return ctx
+
+
+def _pagination_context(request, page):
+    params = request.GET.copy()
+    params.pop("page", None)
+    params.pop("all", None)  # Legacy unpaginated results links still work.
+
+    def page_url(number):
+        params["page"] = number
+        return "?" + params.urlencode()
+
+    return {
+        "page_obj": page,
+        "previous_page_url": page_url(page.previous_page_number()) if page.has_previous() else None,
+        "next_page_url": page_url(page.next_page_number()) if page.has_next() else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -208,81 +226,41 @@ def _expand_crontab(ct):
     return hours, minutes
 
 
-def _get_expected_interval(task):
-    """Return the expected run interval in seconds for a periodic task, or None.
-
-    For crontab schedules, computes the smallest gap between consecutive
-    scheduled times using the parsed minute and hour fields, so schedules
-    like ``*/5 * * * *`` correctly return 300 (5 min) instead of 3600.
-    """
-    if task.interval:
-        every = task.interval.every
-        period = task.interval.period
-        multipliers = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400}
-        return every * multipliers.get(period, 60)
-    elif task.crontab:
-        try:
-            hours, minutes = _expand_crontab(task.crontab)
-        except Exception:
-            return 3600  # Fallback
-
-        # Build sorted list of all (hour, minute) pairs as minutes-from-midnight
-        times = sorted(h * 60 + m for h in hours for m in minutes)
-        if len(times) <= 1:
-            return 86400  # Runs once a day or less
-
-        # Smallest gap between consecutive runs (including wrap-around midnight)
-        min_gap = min(times[i + 1] - times[i] for i in range(len(times) - 1))
-        wrap_gap = (1440 - times[-1]) + times[0]  # midnight wrap
-        min_gap = min(min_gap, wrap_gap)
-        return min_gap * 60  # Convert minutes to seconds
-    return None
-
-
-def _get_stale_tasks(periodic_tasks, now):
-    """Find enabled tasks that haven't run within their expected schedule interval."""
+def _get_stale_tasks(periodic_tasks, now, windows=None):
+    """Find tasks whose next expected dispatch has exceeded its grace period."""
+    now = maybe_make_aware(now)
     stale_multiplier = get_stale_multiplier()
     stale = []
     for task in periodic_tasks:
-        if not task.enabled:
+        window = windows[task.pk] if windows is not None else schedule_window(task, now)
+        if window is None or now <= window.deadline(stale_multiplier):
             continue
-        if not task.last_run_at:
-            if task.date_changed and (now - task.date_changed).total_seconds() > 86400:
-                stale.append({"task": task, "reason": "Never executed", "overdue_hours": None})
-            continue
-
-        expected_seconds = _get_expected_interval(task)
-        if expected_seconds:
-            elapsed = (now - task.last_run_at).total_seconds()
-            threshold = expected_seconds * stale_multiplier
-            if elapsed > threshold:
-                overdue_hours = round((elapsed - expected_seconds) / 3600, 1)
-                stale.append({"task": task, "reason": "Overdue", "overdue_hours": overdue_hours})
-
+        stale.append({
+            "task": task,
+            "reason": "Overdue" if task.last_run_at else "Never executed",
+            "overdue_hours": round((now - window.due).total_seconds() / 3600, 1),
+        })
     return stale
 
 
-def _get_periodic_health(periodic_tasks, now, last_24h):
-    """Compute how many periodic tasks ran on schedule vs. missed in the last 24h."""
+def _get_periodic_health(periodic_tasks, now, windows=None):
+    """Classify current schedule health without a fixed 24-hour cutoff."""
+    now = maybe_make_aware(now)
     on_schedule_multiplier = get_on_schedule_multiplier()
     on_schedule = 0
     missed = 0
     never_run = 0
     for task in periodic_tasks:
-        if not task.enabled:
+        window = windows[task.pk] if windows is not None else schedule_window(task, now)
+        if window is None:
             continue
         if not task.last_run_at:
-            never_run += 1
-            continue
-        expected_seconds = _get_expected_interval(task)
-        if not expected_seconds:
-            continue
-        if task.last_run_at >= last_24h:
-            elapsed = (now - task.last_run_at).total_seconds()
-            if elapsed <= expected_seconds * on_schedule_multiplier:
-                on_schedule += 1
+            if now > window.deadline(on_schedule_multiplier):
+                never_run += 1
             else:
-                missed += 1
+                on_schedule += 1
+        elif now <= window.deadline(on_schedule_multiplier):
+            on_schedule += 1
         else:
             missed += 1
     return on_schedule, missed, never_run
@@ -649,14 +627,15 @@ def dashboard(request):
 
     # -- Periodic tasks (1 query, all in-memory after this) --
     periodic_tasks = list(
-        PeriodicTask.objects.select_related("interval", "crontab").order_by("name")
+        PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked").order_by("name")
     )
     enabled_count = sum(1 for t in periodic_tasks if t.enabled)
     disabled_count = sum(1 for t in periodic_tasks if not t.enabled)
 
-    stale_tasks = _get_stale_tasks(periodic_tasks, now)
+    windows = {task.pk: schedule_window(task, now) for task in periodic_tasks}
+    stale_tasks = _get_stale_tasks(periodic_tasks, now, windows)
     periodic_on_schedule, periodic_missed, periodic_never_run = _get_periodic_health(
-        periodic_tasks, now, last_24h
+        periodic_tasks, now, windows
     )
 
     schedule_timeline = _parse_schedule_timeline(periodic_tasks)
@@ -746,7 +725,7 @@ def dashboard(request):
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def task_list(request):
-    qs = PeriodicTask.objects.select_related("interval", "crontab").order_by("name")
+    qs = PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked").order_by("name", "pk")
 
     # Server-side filters
     filter_enabled = request.GET.get("enabled", "")
@@ -770,7 +749,8 @@ def task_list(request):
     elif filter_type == "clocked":
         qs = qs.filter(clocked__isnull=False)
 
-    tasks = list(qs)
+    page = Paginator(qs, 50).get_page(request.GET.get("page"))
+    tasks = list(page.object_list)
 
     # Bulk-fetch latest result and run history to avoid N+1 queries
     task_names = {task.task for task in tasks}
@@ -780,7 +760,14 @@ def task_list(request):
     if task_names:
         for result in (
             TaskResult.objects.filter(task_name__in=task_names)
-            .order_by("task_name", "-date_done")
+            .only("task_name", "status", "date_done")
+            .annotate(history_rank=Window(
+                expression=RowNumber(),
+                partition_by=[F("task_name")],
+                order_by=[F("date_done").desc(), F("pk").desc()],
+            ))
+            .filter(history_rank__lte=10)
+            .order_by("task_name", "-date_done", "-pk")
         ):
             name = result.task_name
             if name not in latest_results:
@@ -797,20 +784,21 @@ def task_list(request):
         "filter_enabled": filter_enabled,
         "filter_search": filter_search,
         "filter_type": filter_type,
+        **_pagination_context(request, page),
     }))
 
 
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def task_detail(request, pk):
-    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab"), pk=pk)
+    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked"), pk=pk)
     return _render_task_detail(request, task)
 
 
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def task_detail_by_name(request, task_name):
-    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab"), task=task_name)
+    task = get_object_or_404(PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked"), task=task_name)
     return _render_task_detail(request, task)
 
 
@@ -869,8 +857,22 @@ def task_run(request, pk):
     try:
         args = json.loads(task.args or "[]")
         kwargs = json.loads(task.kwargs or "{}")
-        sig = signature(task.task, args=args, kwargs=kwargs)
-        sig.apply_async()
+        headers = json.loads(task.headers or "{}")
+        if not isinstance(args, list) or not isinstance(kwargs, dict) or not isinstance(headers, dict):
+            raise ValueError("Task args must be a JSON list; kwargs and headers must be JSON objects")
+        # Match Beat's delivery options without constructing a ModelEntry,
+        # which can modify the schedule when it encounters invalid data.
+        options = {
+            name: getattr(task, name)
+            for name in ("queue", "exchange", "routing_key", "priority")
+            if getattr(task, name) is not None
+        }
+        if task.expires_ is not None:
+            options["expires"] = task.expires_
+        headers["periodic_task_name"] = task.name
+        options["headers"] = headers
+        celery_app = get_celery_app()
+        celery_app.signature(task.task, args=args, kwargs=kwargs).apply_async(**options)
         messages.success(request, f"Task '{task.name}' has been queued.")
     except Exception as e:
         messages.error(request, f"Failed to queue task: {e}")
@@ -904,11 +906,9 @@ def task_revoke(request, task_id):
 @login_required
 @permission_required("saladbar.can_view_saladbar", raise_exception=True)
 def result_list(request):
-    limit = 1000
-    if request.GET.get("all"):
-        limit = 5000
-
-    qs = TaskResult.objects.order_by("-date_done")
+    qs = TaskResult.objects.only(
+        "task_name", "task_id", "status", "date_created", "date_done", "worker"
+    ).order_by("-date_done", "-pk")
 
     # Server-side filters
     filter_status = request.GET.get("status", "")
@@ -925,11 +925,11 @@ def result_list(request):
     if filter_date_to:
         qs = qs.filter(date_done__lte=filter_date_to)
 
-    results = qs[:limit]
+    page = Paginator(qs, 50).get_page(request.GET.get("page"))
 
     return render(request, "saladbar/result_list.html", _ctx({
-        "results": results,
-        "limit": limit,
+        "results": page.object_list,
+        **_pagination_context(request, page),
         "filter_status": filter_status,
         "filter_task_name": filter_task_name,
         "filter_date_from": filter_date_from,
@@ -1055,7 +1055,7 @@ def prometheus_metrics(request):
 
     # -- Periodic tasks: stale count --
     periodic_tasks = list(
-        PeriodicTask.objects.select_related("interval", "crontab").filter(enabled=True)
+        PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked").filter(enabled=True)
     )
     stale_tasks = _get_stale_tasks(periodic_tasks, now)
     lines.append("# HELP saladbar_periodic_tasks_stale Number of stale periodic tasks")

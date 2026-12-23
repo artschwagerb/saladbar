@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 ## Project Overview
 
@@ -11,7 +11,7 @@ Designed to be reusable across any Django + Celery + Redis project.
 No local Python required. Everything runs in Docker:
 
 ```bash
-make check    # Build package, run 45 tests, twine check, import verify
+make check    # Build package, run tests, twine check, import verify
 make build    # Build and copy dist/ artifacts locally
 make test     # Run tests only
 make clean    # Remove dist/, build/, *.egg-info
@@ -25,7 +25,8 @@ make publish  # Build + upload to PyPI (needs TWINE_USERNAME/TWINE_PASSWORD)
 ```
 src/saladbar/
 ├── conf.py              # Settings with defaults (base template, celery app, queue names)
-├── views.py             # All views + helper functions (single file, ~860 lines)
+├── views.py             # Views, dashboard aggregation, infrastructure helpers
+├── schedules.py         # Read-only Beat schedule windows and calendar due times
 ├── urls.py              # 10 URL patterns under app_name="saladbar"
 ├── models.py            # SaladBarPermissions (unmanaged, permissions-only)
 ├── apps.py              # SaladbarConfig
@@ -46,6 +47,9 @@ src/saladbar/
 - **In-memory cache** (`_infra_cache`) caches Celery inspector + Redis info (configurable via `SALADBAR_CACHE_TTL`, default 30s) to avoid 1-4s latency on every page load. Module-level dict, per-process.
 - **Redis connection pooling.** A module-level `ConnectionPool` is lazily initialized and reused across requests, avoiding per-request connection overhead.
 - **Server-side filtering.** Task list and result list views support server-side filtering via GET parameters (bookmarkable URLs).
+- **Bounded list queries.** Task and result lists use 50-row pages. Task history is limited in SQL to ten results per visible task name; list queries defer result payloads.
+- **Schedule health uses Beat schedule objects.** Calendar rules and timezones determine previous/next due times; interval multipliers add grace. Do not instantiate `ModelEntry` for monitoring: it can write to the schedule. Completed one-off, expired, disabled, and future-start tasks are excluded.
+- **Manual runs preserve Beat delivery options.** Use the configured Celery app with queue, exchange, routing key, priority, expiry, and headers, including the periodic task name. Do not advance Beat's last-run timestamp or counters.
 
 ### Settings (all optional)
 
@@ -94,7 +98,7 @@ All under `app_name = "saladbar"`:
 ### views.py Structure
 
 The file is organized as:
-1. **Helpers** (lines ~35-410): `_get_redis_client`, `_get_infra_cached`, `_get_redis_info`, `_get_worker_info`, `_get_in_flight_tasks`, `_expand_crontab`, `_get_expected_interval`, `_get_stale_tasks`, `_get_periodic_health`, `_get_error_groups`, `_parse_schedule_timeline`, `_parse_cron_field`
+1. **Helpers**: `_get_redis_client`, `_get_infra_cached`, `_get_redis_info`, `_get_worker_info`, `_get_in_flight_tasks`, `_expand_crontab`, `_get_stale_tasks`, `_get_periodic_health`, `_get_error_groups`, `_parse_schedule_timeline`, `_parse_cron_field`. Schedule windows are calculated in `schedules.py`.
 2. **Views** (lines ~410-980): `dashboard`, `task_list`, `task_detail`, `task_detail_by_name`, `_render_task_detail`, `task_run`, `task_revoke`, `result_list`, `result_detail`, `queue_purge`, `task_status`, `prometheus_metrics`
 
 The `_ctx()` helper injects `saladbar_base_template` into every template context.
@@ -109,7 +113,9 @@ The app reads from these django-celery models but does not define any Celery tas
 
 100+ tests in `tests/` using Django's test framework with SQLite in-memory DB:
 
-- `test_helpers.py` — Pure logic tests for cron parsing, interval calculation, error grouping, stale detection, timeline parsing, crontab expansion, Redis connection pool
+- `test_helpers.py` — Pure logic tests for cron parsing, error grouping, timeline parsing, crontab expansion, Redis connection pool
+- `test_schedules.py` — Calendar restrictions, timezone/DST, solar and clocked schedules, grace periods, and read-only schedule health (solar test requires optional `ephem`)
+- `test_operations.py` — Manual delivery options, permission-aware controls, pagination, and bounded history queries
 - `test_conf.py` — Settings resolution with `@override_settings` for all configurable settings
 - `test_views.py` — Permission enforcement, view rendering, API response format, result truncation, empty-state rendering, server-side filtering (task list + result list), retry tracking, Prometheus metrics endpoint
 

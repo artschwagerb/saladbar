@@ -1,0 +1,14 @@
+<nav class="d-flex flex-wrap justify-content-between align-items-center gap-2 my-3" aria-label="Pagination">
+    <span class="text-muted small">
+        {{ page_obj.start_index }}–{{ page_obj.end_index }} of {{ page_obj.paginator.count }}
+        · Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}
+    </span>
+    <div class="d-flex gap-2">
+        {% if previous_page_url %}
+        <a href="{{ previous_page_url }}" class="btn btn-outline-secondary btn-sm" rel="prev">Previous</a>
+        {% endif %}
+        {% if next_page_url %}
+        <a href="{{ next_page_url }}" class="btn btn-outline-secondary btn-sm" rel="next">Next</a>
+        {% endif %}
+    </div>
+</nav>

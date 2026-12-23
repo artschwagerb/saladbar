@@ -112,16 +112,36 @@ Assign these to users or groups via the Django admin.
 - Stale task detection
 - Auto-refresh with countdown timer
 
+Schedule health uses the actual Beat schedule, including weekday/month restrictions,
+the crontab timezone, intervals, solar events, and clocked tasks. It measures the
+next expected dispatch after `last_run_at`, rather than requiring every task to
+run within 24 hours. A new task uses `date_changed` as its initial reference.
+Disabled, future-start, expired, and completed one-off tasks are excluded.
+
+For repeating schedules, the grace period is the gap between the preceding and
+next scheduled occurrence multiplied by `(multiplier - 1)`. A multiplier of `1`
+flags tasks as soon as their due time passes; the defaults allow half a cycle
+before “Missed Window” and one cycle before “Stale.” Clocked tasks use their exact
+due time. “Never Run · Overdue” includes only new tasks whose first expected run
+has exceeded the grace period. This measures Beat dispatch timing, not whether
+the dispatched task completed successfully.
+
+Solar schedules require Celery's optional `ephem` package. Invalid or unavailable
+schedules are logged and excluded from health counts.
+
 ### Task List
 
 - Server-side filtering by enabled/disabled status, schedule type, and name search
-- Run history visualization per task
-- One-click task execution
+- 50 tasks per page, with filters preserved in pagination links
+- Run history visualization using only the ten latest results per task on the current page
+- One-click task execution for users with `can_manage_saladbar`
 
 ### Task Logs (Results)
 
 - Server-side filtering by status, task name, and date range
 - Filters are bookmarkable via GET parameters
+- 50 results per page, with access to older results through pagination
+- Result payloads and tracebacks are loaded only on the detail page
 
 ### Task Detail
 
@@ -134,6 +154,12 @@ Assign these to users or groups via the Django admin.
 - Manual task execution
 - Task revocation (with optional terminate)
 - Queue purge
+
+Manual execution uses `SALADBAR_CELERY_APP` (or the current Celery app by default)
+and preserves the periodic task's arguments, queue, exchange, routing key,
+priority, expiry, and headers. It includes the periodic task name in message
+headers for result attribution. A manual run does not advance Beat's schedule or
+change its run counters.
 
 ## URL Routes
 

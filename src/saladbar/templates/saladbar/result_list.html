@@ -62,11 +62,7 @@
                 </ol>
             </nav>
             <h1 class="fw-bold">Task Logs</h1>
-            <p class="text-muted mb-0">Showing {% if filter_status or filter_task_name or filter_date_from or filter_date_to %}filtered{% endif %} results (limit {{ limit }}).
-                {% if limit == 1000 %}
-                <a href="?all=1{% if filter_status %}&status={{ filter_status }}{% endif %}{% if filter_task_name %}&task_name={{ filter_task_name }}{% endif %}{% if filter_date_from %}&date_from={{ filter_date_from }}{% endif %}{% if filter_date_to %}&date_to={{ filter_date_to }}{% endif %}">Show more (5000)</a>
-                {% endif %}
-            </p>
+            <p class="text-muted mb-0">{% if filter_status or filter_task_name or filter_date_from or filter_date_to %}Filtered task{% else %}Task{% endif %} results, 50 per page.</p>
         </div>
         <a href="{% url 'saladbar:dashboard' %}" class="btn btn-outline-secondary btn-sm">
             <i class="fa-solid fa-arrow-left me-1"></i> Dashboard
@@ -75,7 +71,6 @@
 
     <!-- Filter -->
     <form method="get" class="filter-bar mb-4">
-        {% if limit == 5000 %}<input type="hidden" name="all" value="1">{% endif %}
         <div class="row g-3 align-items-end">
             <div class="col-auto">
                 <label class="form-label fw-semibold mb-1" style="font-size: 0.8rem; color: #475569;">Status</label>
@@ -103,7 +98,7 @@
             <div class="col-auto">
                 <button type="submit" class="btn btn-primary btn-sm" style="border-radius: 8px;"><i class="fa-solid fa-filter me-1"></i>Apply</button>
                 {% if filter_status or filter_task_name or filter_date_from or filter_date_to %}
-                <a href="{% url 'saladbar:result-list' %}{% if limit == 5000 %}?all=1{% endif %}" class="btn btn-outline-secondary btn-sm ms-1" style="border-radius: 8px;">Clear</a>
+                <a href="{% url 'saladbar:result-list' %}" class="btn btn-outline-secondary btn-sm ms-1" style="border-radius: 8px;">Clear</a>
                 {% endif %}
             </div>
         </div>
@@ -158,6 +153,7 @@
             </div>
         </div>
     </div>
+    {% include "saladbar/includes/pagination.html" %}
 </div>
 {% endblock content %}
 
