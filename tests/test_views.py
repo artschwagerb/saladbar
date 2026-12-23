@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
-from django.test import TestCase, RequestFactory
+from django.test import TestCase, RequestFactory, override_settings
 from django.utils import timezone
 from django_celery_beat.models import CrontabSchedule, IntervalSchedule, PeriodicTask
 from django_celery_results.models import TaskResult
@@ -139,7 +139,8 @@ class DashboardEmptyStateTests(TestCase):
         response = self.client.get("/saladbar/")
         self.assertEqual(response.status_code, 200)
         content = response.content.decode()
-        # Chart canvases should NOT be rendered when there's no data
+        # Chart canvas should NOT be rendered when there's no data
+        self.assertNotIn('id="flowChart"', content)
         self.assertNotIn('id="hourlyChart"', content)
         self.assertNotIn('id="dailyChart"', content)
         self.assertNotIn('id="queueDepthChart"', content)
@@ -150,9 +151,9 @@ class DashboardEmptyStateTests(TestCase):
         self.client.login(username="viewer", password="testpass")
         response = self.client.get("/saladbar/")
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "No task data in the last 24 hours")
-        self.assertContains(response, "No task data in the last 7 days")
-        self.assertContains(response, "No queue data in the last 24 hours")
+        self.assertContains(response, "No task data in last 24 hours")
+        self.assertContains(response, "No queue activity in this window.")
+        self.assertContains(response, "All clear")
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_dashboard_empty_state_stats_show_zero(self, mock_infra):
@@ -174,9 +175,9 @@ class DashboardEmptyStateTests(TestCase):
         response = self.client.get("/saladbar/")
         self.assertEqual(response.status_code, 200)
         context = response.context
-        self.assertFalse(context["has_hourly_data"])
-        self.assertFalse(context["has_daily_data"])
-        self.assertFalse(context["has_queue_depth_data"])
+        self.assertFalse(context["has_flow_data"])
+        self.assertEqual(context["task_rows"], [])
+        self.assertEqual(context["attention_items"], [])
 
 
 class TaskListViewTests(TestCase):
@@ -408,15 +409,13 @@ class RetryTrackingDashboardTests(TestCase):
     def test_dashboard_retry_tasks_in_context(self, mock_infra):
         response = self.client.get("/saladbar/")
         self.assertEqual(response.status_code, 200)
-        retry_tasks = response.context["retry_tasks"]
-        self.assertEqual(len(retry_tasks), 2)
-        # Sorted by total_retries desc, flaky_task has 3 retries
-        self.assertEqual(retry_tasks[0]["task_name"], "app.flaky_task")
-        self.assertEqual(retry_tasks[0]["total_retries"], 3)
-        self.assertEqual(retry_tasks[0]["count"], 5)
-        self.assertEqual(retry_tasks[1]["task_name"], "app.other_task")
-        self.assertEqual(retry_tasks[1]["total_retries"], 1)
-        self.assertEqual(retry_tasks[1]["count"], 1)
+        rows = {row["task_name"]: row for row in response.context["task_rows"]}
+        self.assertEqual(set(rows), {"app.flaky_task", "app.other_task"})
+        self.assertEqual(rows["app.flaky_task"]["retries"], 3)
+        self.assertEqual(rows["app.flaky_task"]["runs"], 5)
+        self.assertEqual(rows["app.flaky_task"]["retry_rate"], 60.0)
+        self.assertEqual(rows["app.other_task"]["retries"], 1)
+        self.assertEqual(rows["app.other_task"]["runs"], 1)
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_dashboard_total_retries_24h(self, mock_infra):
@@ -426,15 +425,16 @@ class RetryTrackingDashboardTests(TestCase):
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_dashboard_renders_retry_section(self, mock_infra):
         response = self.client.get("/saladbar/")
-        self.assertContains(response, "Tasks with Retries")
         self.assertContains(response, "app.flaky_task")
-        self.assertContains(response, "5")
+        self.assertContains(response, "60.0%")
+        self.assertContains(response, "4 retries in last 24 hours")
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_dashboard_no_retries_hides_section(self, mock_infra):
         TaskResult.objects.filter(status="RETRY").delete()
         response = self.client.get("/saladbar/")
         self.assertNotContains(response, "Tasks with Retries")
+        self.assertNotContains(response, "retries in last 24 hours")
         self.assertEqual(response.context["total_retries_24h"], 0)
 
 
@@ -535,9 +535,10 @@ class DashboardUsabilityTests(TestCase):
                 date_created=now - timedelta(seconds=secs, minutes=1 + i),
                 date_done=now - timedelta(minutes=1 + i),
             )
-        response = self.client.get("/saladbar/")
-        slowest = response.context["slowest_tasks"]
-        self.assertEqual([t["task_name"] for t in slowest], ["app.recurring"])
+        response = self.client.get("/saladbar/", {"sort": "avg_runtime"})
+        rows = response.context["task_rows"]
+        self.assertEqual(rows[0]["task_name"], "app.recurring")
+        self.assertEqual(rows[0]["runs"], 2)
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_dashboard_links_task_names_and_shows_refresh(self, mock_infra):
@@ -589,6 +590,95 @@ class DashboardUsabilityTests(TestCase):
         )
         response = self.client.get("/saladbar/")
         self.assertEqual([q["name"] for q in response.context["queue_summary"]], ["celery"])
+
+
+class DashboardScopeAndOperationsTests(TestCase):
+    def setUp(self):
+        self.view_perm, _ = _get_or_create_permissions()
+        self.user = User.objects.create_user(username="viewer", password="testpass")
+        self.user.user_permissions.add(self.view_perm)
+        self.client.login(username="viewer", password="testpass")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_range_filter_scopes_stats_and_rows(self, mock_infra):
+        now = timezone.now()
+        old = TaskResult.objects.create(task_id="old", task_name="app.old", status="SUCCESS")
+        TaskResult.objects.filter(pk=old.pk).update(
+            date_done=now - timedelta(days=3), date_created=now - timedelta(days=3, seconds=5),
+        )
+        TaskResult.objects.create(task_id="new", task_name="app.new", status="SUCCESS")
+        recent = self.client.get("/saladbar/", {"range": "24h"})
+        self.assertEqual(recent.context["total"], 1)
+        self.assertEqual([r["task_name"] for r in recent.context["task_rows"]], ["app.new"])
+        weekly = self.client.get("/saladbar/", {"range": "7d"})
+        self.assertEqual(weekly.context["total"], 2)
+        self.assertEqual(
+            {r["task_name"] for r in weekly.context["task_rows"]}, {"app.new", "app.old"}
+        )
+        self.assertContains(recent, "Last 24 hours")
+        self.assertContains(weekly, "Last 7 days")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_task_filter_scopes_stats_and_rows(self, mock_infra):
+        TaskResult.objects.create(task_id="a", task_name="app.send_email", status="SUCCESS")
+        TaskResult.objects.create(task_id="b", task_name="app.send_email", status="FAILURE")
+        TaskResult.objects.create(task_id="c", task_name="app.process", status="SUCCESS")
+        response = self.client.get("/saladbar/", {"task": "send_email"})
+        self.assertEqual(response.context["total"], 2)
+        self.assertEqual(response.context["failures"], 1)
+        self.assertEqual([r["task_name"] for r in response.context["task_rows"]], ["app.send_email"])
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_sort_failures_orders_task_rows(self, mock_infra):
+        for i in range(3):
+            TaskResult.objects.create(task_id=f"f-{i}", task_name="app.failing", status="FAILURE")
+        TaskResult.objects.create(task_id="s-1", task_name="app.ok", status="SUCCESS")
+        response = self.client.get("/saladbar/", {"sort": "failures"})
+        self.assertEqual(response.context["task_rows"][0]["task_name"], "app.failing")
+        self.assertEqual(response.context["task_rows"][0]["failures"], 3)
+
+    @patch("saladbar.views._get_infra_cached")
+    def test_live_queues_merge_depth_and_active_tasks(self, mock_infra):
+        worker = {
+            "name": "celery@worker-1",
+            "active_task_list": [{
+                "id": "abc", "name": "app.routed", "time_start": timezone.now().timestamp(),
+                "delivery_info": {"routing_key": "bulk"},
+            }],
+            "reserved_task_list": [],
+        }
+        mock_infra.return_value = (
+            [worker],
+            {"connected": True, "queue_lengths": {"bulk": 5}, "total_queued": 5,
+             "version": "7", "used_memory_human": "1M", "ops_per_sec": 1,
+             "connected_clients": 2, "uptime_days": 1},
+        )
+        with override_settings(CELERY_TASK_ROUTES={"app.*": {"queue": "bulk"}}):
+            TaskResult.objects.create(task_id="r1", task_name="app.routed", status="SUCCESS")
+            response = self.client.get("/saladbar/")
+        queues = {q["name"]: q for q in response.context["live_queues"]}
+        self.assertEqual(queues["bulk"]["depth"], 5)
+        self.assertEqual(queues["bulk"]["active_count"], 1)
+        self.assertEqual(queues["bulk"]["total"], 1)
+        self.assertContains(response, "5 messages queued in broker")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_failure_adds_attention_item_linking_to_failures(self, mock_infra):
+        TaskResult.objects.create(task_id="bad", task_name="app.bad", status="FAILURE")
+        response = self.client.get("/saladbar/")
+        titles = [item["title"] for item in response.context["attention_items"]]
+        self.assertIn("1 failure in last 24 hours", titles)
+        self.assertContains(response, 'href="#failures"')
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_schedule_timeline_lives_on_periodic_tasks_page(self, mock_infra):
+        crontab = CrontabSchedule.objects.create(minute="*/5", hour="*")
+        PeriodicTask.objects.create(name="Frequent", task="app.frequent", crontab=crontab)
+        dashboard = self.client.get("/saladbar/")
+        self.assertNotContains(dashboard, "24-Hour Schedule Timeline")
+        task_list = self.client.get("/saladbar/tasks/")
+        self.assertContains(task_list, "Today's Schedule Timeline")
+        self.assertGreater(task_list.context["schedule_execution_count"], 0)
 
 
 class TaskDetailHealthTests(TestCase):

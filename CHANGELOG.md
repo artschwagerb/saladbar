@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Fetch at most ten history entries per task on the visible page using a database window query; omit large result payloads from list queries.
 - Always show a Currently Running section with live elapsed runtime, average runtime, and slow-task badges.
 - Add dashboard refresh control, task drill-down links, compact empty states, and run confirmations.
+- Reorganize the dashboard around a shared time-range/task scope: Needs Attention summary, KPI deltas, Live Operations, a single task-flow chart, one Task Performance & Health table, scoped Failures & Errors, and a collapsible broker panel.
+- Move the 24-hour schedule timeline to the Periodic Tasks page.
 
 ### Added
 - Show schedule health and next due time on task detail pages.

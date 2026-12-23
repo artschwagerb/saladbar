@@ -3,8 +3,9 @@ import json
 import logging
 import re
 import time as _time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import redis
@@ -14,10 +15,11 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.core.paginator import Paginator
-from django.db.models import Count, F, Q, Window
+from django.db.models import Count, F, Max, Q, Window
 from django.db.models.functions import RowNumber, TruncDate, TruncHour
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -443,6 +445,53 @@ def _parse_cron_field(field, max_val):
     return valid
 
 
+DASHBOARD_RANGES = {
+    "1h": {"hours": 1, "bucket": "hour", "label": "Last 1 hour", "short": "1h"},
+    "6h": {"hours": 6, "bucket": "hour", "label": "Last 6 hours", "short": "6h"},
+    "24h": {"hours": 24, "bucket": "hour", "label": "Last 24 hours", "short": "24h"},
+    "7d": {"hours": 168, "bucket": "day", "label": "Last 7 days", "short": "7d"},
+}
+DASHBOARD_SORTS = ("runs", "failures", "avg_runtime", "retries", "name")
+
+
+def _task_schedule_status(task, window, now):
+    """Classify a single task's schedule health, matching dashboard counts."""
+    if window is None:
+        return None
+    if not task.last_run_at and now > window.deadline(get_on_schedule_multiplier()):
+        return "never_run"
+    if now > window.deadline(get_stale_multiplier()):
+        return "stale"
+    if now > window.deadline(get_on_schedule_multiplier()):
+        return "missed"
+    return "on_schedule"
+
+
+def _delta_meta(current, prior, higher_is_better=True, points=False):
+    """Return display text/class comparing current to the prior window."""
+    current = current or 0
+    if not prior:
+        if not current:
+            return {"text": "no change vs prior", "class": "text-muted"}
+        return {"text": "new in this window", "class": "text-muted"}
+    change = current - prior
+    if abs(change) < 1e-9:
+        return {"text": "no change vs prior", "class": "text-muted"}
+    sign = "+" if change > 0 else ""
+    if points:
+        text = f"{sign}{round(change, 1)} pts vs prior"
+    else:
+        pct = round(change / abs(prior) * 100, 1)
+        text = f"{sign}{pct}% vs prior"
+    if higher_is_better is None:
+        css = "text-muted"
+    elif (change > 0) == higher_is_better:
+        css = "text-success"
+    else:
+        css = "text-danger"
+    return {"text": text, "class": css}
+
+
 # ---------------------------------------------------------------------------
 # Views
 # ---------------------------------------------------------------------------
@@ -453,184 +502,86 @@ def _parse_cron_field(field, max_val):
 def dashboard(request):
     now = timezone.now()
     current_tz = timezone.get_current_timezone()
-    last_24h = now - timedelta(hours=24)
-    last_7d = now - timedelta(days=7)
-    last_1h = now - timedelta(hours=1)
+    range_key = request.GET.get("range", "24h")
+    if range_key not in DASHBOARD_RANGES:
+        range_key = "24h"
+    range_conf = DASHBOARD_RANGES[range_key]
+    sort_key = request.GET.get("sort", "runs")
+    if sort_key not in DASHBOARD_SORTS:
+        sort_key = "runs"
+    filter_task = request.GET.get("task", "").strip()
+    start = now - timedelta(hours=range_conf["hours"])
 
-    # Base querysets (lazy — no DB hit until evaluated)
-    results_24h = TaskResult.objects.filter(date_done__gte=last_24h)
-    results_7d = TaskResult.objects.filter(date_done__gte=last_7d)
+    def task_scope(qs):
+        if filter_task:
+            qs = qs.filter(task_name__icontains=filter_task)
+        return qs
 
-    # -- Consolidated 24h stats (1 query instead of 4) --
-    stats_24h = results_24h.aggregate(
+    results_qs = task_scope(TaskResult.objects.filter(date_done__gte=start))
+    stats = results_qs.aggregate(
         total=Count("id"),
         successes=Count("id", filter=Q(status="SUCCESS")),
         failures=Count("id", filter=Q(status="FAILURE")),
         retries=Count("id", filter=Q(status="RETRY")),
     )
-    total_24h = stats_24h["total"]
-    success_24h = stats_24h["successes"]
-    failure_24h = stats_24h["failures"]
-    success_rate_24h = round((success_24h / total_24h * 100), 1) if total_24h else 0
+    total = stats["total"]
+    successes = stats["successes"]
+    failures = stats["failures"]
+    retries = stats["retries"]
+    success_rate = round(successes / total * 100, 1) if total else 0
+    failure_rate = round(failures / total * 100, 1) if total else 0
 
-    # Throughput: tasks/minute over the last hour
-    total_1h = TaskResult.objects.filter(date_done__gte=last_1h).count()
-    throughput = round(total_1h / 60, 1)
-
-    # -- Runtime data (1 query — reused for avg runtime, slowest tasks, long-running) --
-    task_runtimes = {}
+    task_runtimes = defaultdict(list)
     all_runtimes = []
     for created, done, name in (
-        results_24h.filter(
-            status="SUCCESS",
-            date_created__isnull=False,
-            date_done__isnull=False,
-        )
+        results_qs.filter(status="SUCCESS", date_created__isnull=False, date_done__isnull=False)
         .order_by("-date_done")
         .values_list("date_created", "date_done", "task_name")[:get_max_runtime_records()]
     ):
         if done and created:
             secs = (done - created).total_seconds()
-            task_runtimes.setdefault(name, []).append(secs)
+            task_runtimes[name].append(secs)
             all_runtimes.append(secs)
     avg_runtime_s = round(sum(all_runtimes) / len(all_runtimes), 1) if all_runtimes else 0
 
-    slowest_tasks = sorted(
-        [
-            {"task_name": name, "avg_seconds": round(sum(times) / len(times), 1), "count": len(times)}
-            for name, times in task_runtimes.items()
-            if len(times) >= 2
-        ],
-        key=lambda x: -x["avg_seconds"],
-    )[:10]
+    last_1h = now - timedelta(hours=1)
+    one_hour_qs = task_scope(TaskResult.objects.filter(date_done__gte=last_1h))
+    total_1h = one_hour_qs.count()
+    throughput = round(total_1h / 60, 1)
 
-    # -- Hourly volume chart (reused for queue depth chart) --
-    hourly_volume = list(
-        results_24h
-        .annotate(hour=TruncHour("date_done", tzinfo=current_tz))
-        .values("hour")
-        .annotate(
-            total=Count("id"),
-            successes=Count("id", filter=Q(status="SUCCESS")),
-            failures=Count("id", filter=Q(status="FAILURE")),
+    window_length = now - start
+    prior_start = start - window_length
+    prior_qs = task_scope(
+        TaskResult.objects.filter(date_done__gte=prior_start, date_done__lt=start)
+    )
+    prior_stats = prior_qs.aggregate(
+        total=Count("id"),
+        successes=Count("id", filter=Q(status="SUCCESS")),
+        failures=Count("id", filter=Q(status="FAILURE")),
+        retries=Count("id", filter=Q(status="RETRY")),
+    )
+    prior_total = prior_stats["total"]
+    prior_success_rate = (
+        round(prior_stats["successes"] / prior_total * 100, 1) if prior_total else 0
+    )
+    prior_rows = (
+        prior_qs.filter(status="SUCCESS", date_created__isnull=False, date_done__isnull=False)
+        .order_by("-date_done")
+        .values_list("date_created", "date_done")[:get_max_runtime_records()]
+    )
+    prior_runtimes = [
+        (done - created).total_seconds() for created, done in prior_rows if done and created
+    ]
+    prior_avg_runtime = (
+        round(sum(prior_runtimes) / len(prior_runtimes), 1) if prior_runtimes else 0
+    )
+    prior_1h = task_scope(
+        TaskResult.objects.filter(
+            date_done__gte=last_1h - timedelta(hours=1), date_done__lt=last_1h
         )
-        .order_by("hour")
     )
-    chart_labels, chart_success, chart_failure = [], [], []
-    hourly_completed_map = {}
-    for entry in hourly_volume:
-        label = timezone.localtime(entry["hour"]).strftime("%H:%M")
-        chart_labels.append(label)
-        chart_success.append(entry["successes"])
-        chart_failure.append(entry["failures"])
-        hourly_completed_map[entry["hour"]] = entry["total"]
+    prior_throughput = round(prior_1h.count() / 60, 1)
 
-    # Queue depth: queued (by date_created) vs completed (reuse hourly_volume)
-    hourly_queued_map = dict(
-        results_24h
-        .filter(date_created__isnull=False)
-        .annotate(hour=TruncHour("date_created", tzinfo=current_tz))
-        .values("hour")
-        .annotate(queued=Count("id"))
-        .order_by("hour")
-        .values_list("hour", "queued")
-    )
-    all_hours = sorted(set(list(hourly_queued_map.keys()) + list(hourly_completed_map.keys())))
-    queue_depth_labels = []
-    queue_depth_queued = []
-    queue_depth_completed = []
-    for h in all_hours:
-        queue_depth_labels.append(timezone.localtime(h).strftime("%H:%M"))
-        queue_depth_queued.append(hourly_queued_map.get(h, 0))
-        queue_depth_completed.append(hourly_completed_map.get(h, 0))
-
-    # Daily volume chart (7d)
-    daily_volume = (
-        results_7d
-        .annotate(day=TruncDate("date_done", tzinfo=current_tz))
-        .values("day")
-        .annotate(
-            successes=Count("id", filter=Q(status="SUCCESS")),
-            failures=Count("id", filter=Q(status="FAILURE")),
-        )
-        .order_by("day")
-    )
-    daily_labels, daily_success, daily_failure = [], [], []
-    for entry in daily_volume:
-        daily_labels.append(entry["day"].strftime("%b %d"))
-        daily_success.append(entry["successes"])
-        daily_failure.append(entry["failures"])
-
-    # -- Top tasks with trend (2 queries: current 24h + prior 24h) --
-    top_tasks_qs = (
-        results_24h
-        .values("task_name")
-        .annotate(
-            count=Count("id"),
-            failures=Count("id", filter=Q(status="FAILURE")),
-        )
-        .order_by("-count")[:10]
-    )
-    prior_24h_start = now - timedelta(hours=48)
-    prior_task_stats = {}
-    for row in (
-        TaskResult.objects.filter(date_done__gte=prior_24h_start, date_done__lt=last_24h)
-        .values("task_name")
-        .annotate(count=Count("id"), failures=Count("id", filter=Q(status="FAILURE")))
-    ):
-        if row["count"]:
-            prior_task_stats[row["task_name"]] = round(row["failures"] / row["count"] * 100, 1)
-
-    top_tasks = []
-    for t in top_tasks_qs:
-        current_rate = round(t["failures"] / t["count"] * 100, 1) if t["count"] else 0
-        prior_rate = prior_task_stats.get(t["task_name"])
-        if prior_rate is not None:
-            if current_rate > prior_rate + 2:
-                t["trend"] = "worsening"
-            elif current_rate < prior_rate - 2:
-                t["trend"] = "improving"
-            else:
-                t["trend"] = "stable"
-        else:
-            t["trend"] = "new"
-        top_tasks.append(t)
-
-    # -- Recent failures + error grouping (1 query) --
-    recent_failure_qs = list(
-        TaskResult.objects.filter(status="FAILURE", date_done__gte=last_24h)
-        .order_by("-date_done")[:100]
-        .values("id", "task_name", "date_done", "result", "traceback")
-    )
-    error_groups = _get_error_groups(recent_failure_qs)
-    recent_failures = recent_failure_qs[:10]
-
-    # Failure rate by task (7d)
-    failure_by_task = (
-        results_7d
-        .values("task_name")
-        .annotate(
-            total=Count("id"),
-            failures=Count("id", filter=Q(status="FAILURE")),
-        )
-        .filter(failures__gt=0)
-        .order_by("-failures")[:10]
-    )
-
-    # -- Retry tracking (1 query; executions count all results for the task) --
-    retry_tasks = list(
-        results_24h
-        .values("task_name")
-        .annotate(
-            total_retries=Count("id", filter=Q(status="RETRY")),
-            count=Count("id"),
-        )
-        .filter(total_retries__gt=0)
-        .order_by("-total_retries")[:10]
-    )
-    total_retries_24h = stats_24h["retries"]
-
-    # -- Per-queue stats (1 query, Python-side grouping) --
     queue_routing = getattr(settings, "CELERY_TASK_ROUTES", {})
     try:
         default_queue = get_celery_app().conf.task_default_queue or "celery"
@@ -649,8 +600,103 @@ def dashboard(request):
         _queue_cache[task_name] = default_queue
         return default_queue
 
+    periodic_tasks = list(
+        PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked")
+        .order_by("name")
+    )
+    enabled_count = sum(1 for t in periodic_tasks if t.enabled)
+    disabled_count = sum(1 for t in periodic_tasks if not t.enabled)
+    windows = {task.pk: schedule_window(task, now) for task in periodic_tasks}
+    stale_tasks = _get_stale_tasks(periodic_tasks, now, windows)
+    periodic_on_schedule, periodic_missed, periodic_never_run = _get_periodic_health(
+        periodic_tasks, now, windows
+    )
+    schedule_info = {}
+    periodic_by_task = {}
+    for task in periodic_tasks:
+        window = windows[task.pk]
+        schedule_info[task.pk] = {
+            "status": _task_schedule_status(task, window, now),
+            "next_due": window.due if window else None,
+        }
+        periodic_by_task.setdefault(task.task, task)
+
+    task_count_rows = (
+        results_qs.exclude(task_name__isnull=True).exclude(task_name="")
+        .values("task_name")
+        .annotate(
+            runs=Count("id"),
+            successes=Count("id", filter=Q(status="SUCCESS")),
+            failures=Count("id", filter=Q(status="FAILURE")),
+            retries=Count("id", filter=Q(status="RETRY")),
+            last_failure=Max("date_done", filter=Q(status="FAILURE")),
+        )
+    )
+    prior_task_stats = {
+        row["task_name"]: row
+        for row in prior_qs.exclude(task_name__isnull=True).exclude(task_name="")
+        .values("task_name")
+        .annotate(runs=Count("id"), failures=Count("id", filter=Q(status="FAILURE")))
+    }
+
+    task_rows = []
+    for row in task_count_rows:
+        name = row["task_name"]
+        runs = row["runs"] or 0
+        failure_rate_row = round(row["failures"] / runs * 100, 1) if runs else 0
+        retry_rate_row = round(row["retries"] / runs * 100, 1) if runs else 0
+        times = task_runtimes.get(name)
+        avg_s = round(sum(times) / len(times), 1) if times else None
+        prior = prior_task_stats.get(name)
+        if prior and prior["runs"]:
+            prior_failure_rate = round(prior["failures"] / prior["runs"] * 100, 1)
+            if failure_rate_row > prior_failure_rate + 2:
+                trend = "worsening"
+            elif failure_rate_row < prior_failure_rate - 2:
+                trend = "improving"
+            else:
+                trend = "stable"
+        else:
+            trend = "new"
+        periodic = periodic_by_task.get(name)
+        sched = schedule_info.get(periodic.pk) if periodic else None
+        task_rows.append({
+            "task_name": name,
+            "runs": runs,
+            "successes": row["successes"],
+            "failures": row["failures"],
+            "retries": row["retries"],
+            "failure_rate": failure_rate_row,
+            "retry_rate": retry_rate_row,
+            "avg_runtime": avg_s,
+            "last_failure": row["last_failure"],
+            "trend": trend,
+            "queue": _resolve_queue(name),
+            "periodic_pk": periodic.pk if periodic else None,
+            "periodic_name": periodic.name if periodic else None,
+            "schedule_status": sched["status"] if sched else None,
+            "next_due": sched["next_due"] if sched else None,
+        })
+
+    if sort_key == "failures":
+        task_rows.sort(key=lambda r: (-r["failures"], -r["failure_rate"], -r["runs"], r["task_name"]))
+    elif sort_key == "avg_runtime":
+        # Prefer tasks with at least two runs so one-off jobs don't top "slowest".
+        task_rows.sort(key=lambda r: (
+            r["runs"] < 2, r["avg_runtime"] is None, -(r["avg_runtime"] or 0),
+            -r["runs"], r["task_name"],
+        ))
+    elif sort_key == "retries":
+        task_rows.sort(key=lambda r: (-r["retries"], -r["runs"], r["task_name"]))
+    elif sort_key == "name":
+        task_rows.sort(key=lambda r: r["task_name"].lower())
+    else:
+        task_rows.sort(key=lambda r: (-r["runs"], -r["failures"], r["task_name"]))
+    task_row_total = len(task_rows)
+    task_rows = task_rows[:25]
+
     queue_stats = defaultdict(lambda: {"total": 0, "success": 0, "failure": 0, "runtimes": []})
-    for name, created, done, status in results_24h.values_list(
+    for name, created, done, status in results_qs.values_list(
         "task_name", "date_created", "date_done", "status"
     )[:get_max_result_records()]:
         if not name:
@@ -676,38 +722,9 @@ def dashboard(request):
             "avg_runtime": round(sum(rt) / len(rt), 1) if rt else 0,
         })
 
-    # -- Periodic tasks (1 query, all in-memory after this) --
-    periodic_tasks = list(
-        PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked").order_by("name")
-    )
-    enabled_count = sum(1 for t in periodic_tasks if t.enabled)
-    disabled_count = sum(1 for t in periodic_tasks if not t.enabled)
-
-    windows = {task.pk: schedule_window(task, now) for task in periodic_tasks}
-    stale_tasks = _get_stale_tasks(periodic_tasks, now, windows)
-    periodic_on_schedule, periodic_missed, periodic_never_run = _get_periodic_health(
-        periodic_tasks, now, windows
-    )
-
-    schedule_timeline = _parse_schedule_timeline(periodic_tasks, now)
-    schedule_execution_count = sum(entry.get("runs", 1) for entry in schedule_timeline)
-    timeline_by_hour = defaultdict(list)
-    for entry in schedule_timeline:
-        timeline_by_hour[entry["hour"]].append(entry)
-    timeline_hours = []
-    for h in range(24):
-        timeline_hours.append({
-            "hour": h,
-            "label": f"{h:02d}:00",
-            "tasks": timeline_by_hour.get(h, []),
-            "count": len(timeline_by_hour.get(h, [])),
-        })
-
-    # -- Infrastructure (cached — avoids 1-4s of Celery inspector RPCs) --
     workers, redis_info = _get_infra_cached()
     active_tasks, reserved_tasks = _get_in_flight_tasks(workers)
 
-    # Runtime and long-running detection for currently active tasks
     long_running_multiplier = get_long_running_multiplier()
     for t in active_tasks:
         task_name = t.get("name") or t.get("type", "")
@@ -723,59 +740,228 @@ def dashboard(request):
                     and avg_secs > 5):
                 t["long_running"] = True
 
+    queue_active = Counter()
+    for t in active_tasks + reserved_tasks:
+        routing_key = (t.get("delivery_info") or {}).get("routing_key")
+        if routing_key:
+            queue_active[routing_key] += 1
+
+    queue_lengths = redis_info.get("queue_lengths", {}) if redis_info.get("connected") else {}
+    queue_by_name = {q["name"]: q for q in queue_summary}
+    live_queues = []
+    for name in sorted(set(queue_by_name) | set(queue_lengths)):
+        q = queue_by_name.get(name)
+        live_queues.append({
+            "name": name,
+            "depth": queue_lengths.get(name, 0),
+            "active_count": queue_active.get(name, 0),
+            "total": q["total"] if q else 0,
+            "success_rate": q["success_rate"] if q else 0,
+            "avg_runtime": q["avg_runtime"] if q else 0,
+            "failures": q["failure"] if q else 0,
+        })
+
+    bucket_expr = (
+        TruncHour("date_done", tzinfo=current_tz)
+        if range_conf["bucket"] == "hour" else TruncDate("date_done", tzinfo=current_tz)
+    )
+    flow_rows = {
+        row["bucket"]: row
+        for row in results_qs.annotate(bucket=bucket_expr).values("bucket").annotate(
+            successes=Count("id", filter=Q(status="SUCCESS")),
+            failures=Count("id", filter=Q(status="FAILURE")),
+            retries=Count("id", filter=Q(status="RETRY")),
+        ).order_by("bucket")
+    }
+    created_qs = TaskResult.objects.filter(date_created__gte=start, date_created__lte=now)
+    if filter_task:
+        created_qs = created_qs.filter(task_name__icontains=filter_task)
+    created_bucket = (
+        TruncHour("date_created", tzinfo=current_tz)
+        if range_conf["bucket"] == "hour" else TruncDate("date_created", tzinfo=current_tz)
+    )
+    created_rows = {
+        row["bucket"]: row["created"]
+        for row in created_qs.annotate(bucket=created_bucket).values("bucket")
+        .annotate(created=Count("id")).order_by("bucket")
+    }
+    flow_buckets = sorted(set(flow_rows) | set(created_rows))
+    flow_labels, flow_success, flow_failure, flow_retries, flow_created = [], [], [], [], []
+    for bucket in flow_buckets:
+        row = flow_rows.get(bucket, {})
+        if range_conf["bucket"] == "hour":
+            flow_labels.append(timezone.localtime(bucket).strftime("%H:%M"))
+        else:
+            flow_labels.append(bucket.strftime("%b %d"))
+        flow_success.append(row.get("successes", 0))
+        flow_failure.append(row.get("failures", 0))
+        flow_retries.append(row.get("retries", 0))
+        flow_created.append(created_rows.get(bucket, 0))
+    has_flow_data = bool(flow_labels)
+    flow_partial = False
+    if flow_buckets:
+        now_local = timezone.localtime(now)
+        if range_conf["bucket"] == "hour":
+            current_bucket = now_local.replace(minute=0, second=0, microsecond=0)
+        else:
+            current_bucket = now_local.date()
+        flow_partial = flow_buckets[-1] == current_bucket
+
+    recent_failure_qs = list(
+        results_qs.filter(status="FAILURE").order_by("-date_done")[:100]
+        .values("id", "task_name", "date_done", "result", "traceback")
+    )
+    error_groups = _get_error_groups(recent_failure_qs)
+    recent_failures = recent_failure_qs[:10]
+
+    logs_url = reverse("saladbar:result-list")
+
+    def logs_link(**extra):
+        params = {}
+        if filter_task:
+            params["task_name"] = filter_task
+        params.update({k: v for k, v in extra.items() if v is not None and v != ""})
+        return logs_url + ("?" + urlencode(params) if params else "")
+
+    attention_items = []
+    if stale_tasks:
+        detail = ", ".join(
+            f"{s['task'].name} ({s['reason'].lower()})" for s in stale_tasks[:3]
+        )
+        if len(stale_tasks) > 3:
+            detail += f" +{len(stale_tasks) - 3} more"
+        attention_items.append({
+            "severity": "danger",
+            "title": f"{len(stale_tasks)} periodic task{'' if len(stale_tasks) == 1 else 's'} stale",
+            "detail": detail,
+            "url": reverse("saladbar:task-list"),
+        })
+    if periodic_missed:
+        attention_items.append({
+            "severity": "warning",
+            "title": f"{periodic_missed} periodic task{'' if periodic_missed == 1 else 's'} missed a window",
+            "detail": "Check schedule health and next due times.",
+            "url": reverse("saladbar:task-list"),
+        })
+    if periodic_never_run:
+        attention_items.append({
+            "severity": "warning",
+            "title": f"{periodic_never_run} periodic task{'' if periodic_never_run == 1 else 's'} never ran and are overdue",
+            "detail": "New tasks that have not dispatched within their first window.",
+            "url": reverse("saladbar:task-list"),
+        })
+    if failures:
+        groups_text = ""
+        if error_groups:
+            groups_text = f" across {len(error_groups)} error group{'' if len(error_groups) == 1 else 's'}: " + ", ".join(
+                g["exception"] for g in error_groups[:3]
+            )
+        attention_items.append({
+            "severity": "danger",
+            "title": f"{failures} failure{'' if failures == 1 else 's'} in {range_conf['label'].lower()}",
+            "detail": groups_text.strip(" :"),
+            "url": "#failures",
+        })
+    if retries:
+        attention_items.append({
+            "severity": "warning",
+            "title": f"{retries} retr{'y' if retries == 1 else 'ies'} in {range_conf['label'].lower()}",
+            "detail": f"{round(retries / total * 100, 1) if total else 0}% of executions",
+            "url": logs_link(status="RETRY"),
+        })
+    if redis_info.get("connected") and redis_info.get("total_queued"):
+        queued = redis_info["total_queued"]
+        attention_items.append({
+            "severity": "danger" if queued > 100 else "warning",
+            "title": f"{queued} message{'' if queued == 1 else 's'} queued in broker",
+            "detail": ", ".join(f"{k}: {v}" for k, v in queue_lengths.items()),
+            "url": "#live-ops",
+        })
+    long_running_active = [t for t in active_tasks if t.get("long_running")]
+    if long_running_active:
+        attention_items.append({
+            "severity": "warning",
+            "title": f"{len(long_running_active)} long-running task{'' if len(long_running_active) == 1 else 's'}",
+            "detail": ", ".join(t.get("name", "") for t in long_running_active[:3]),
+            "url": "#currently-running",
+        })
+
+    for row in task_rows:
+        try:
+            row["detail_url"] = reverse("saladbar:task-detail-by-name", args=[row["task_name"]])
+        except Exception:
+            row["detail_url"] = logs_link(task_name=row["task_name"])
+
+    date_from = timezone.localtime(start).date().isoformat()
     context = _ctx({
-        # Stats
-        "total_24h": total_24h,
-        "success_24h": success_24h,
-        "failure_24h": failure_24h,
-        "success_rate_24h": success_rate_24h,
+        "range_key": range_key,
+        "range_label": range_conf["label"],
+        "range_bucket": range_conf["bucket"],
+        "range_tabs": [
+            {"key": key, "short": conf["short"], "label": conf["label"]}
+            for key, conf in DASHBOARD_RANGES.items()
+        ],
+        "filter_task": filter_task,
+        "sort_key": sort_key,
+        "sort_options": [
+            ("runs", "Runs"),
+            ("failures", "Failures"),
+            ("avg_runtime", "Avg runtime"),
+            ("retries", "Retries"),
+            ("name", "Name"),
+        ],
+        "total": total,
+        "successes": successes,
+        "failures": failures,
+        "retries": retries,
+        "success_rate": success_rate,
+        "failure_rate": failure_rate,
         "avg_runtime_s": avg_runtime_s,
         "throughput": throughput,
-        # Periodic tasks
+        "delta_tasks": _delta_meta(total, prior_total, higher_is_better=None),
+        "delta_success": _delta_meta(success_rate, prior_success_rate, True, points=True),
+        "delta_failures": _delta_meta(failures, prior_stats["failures"], False),
+        "delta_retries": _delta_meta(retries, prior_stats["retries"], False),
+        "delta_avg_runtime": _delta_meta(avg_runtime_s, prior_avg_runtime, False),
+        "delta_throughput": _delta_meta(throughput, prior_throughput, True),
+        # Backwards-compatible context keys used by older tests/integrations.
+        "total_24h": total,
+        "success_rate_24h": success_rate,
+        "failure_24h": failures,
+        "total_retries_24h": retries,
+        "task_rows": task_rows,
+        "task_row_total": task_row_total,
         "periodic_task_count": len(periodic_tasks),
         "enabled_count": enabled_count,
         "disabled_count": disabled_count,
-        # Charts
-        "chart_labels": json.dumps(chart_labels),
-        "chart_success": json.dumps(chart_success),
-        "chart_failure": json.dumps(chart_failure),
-        "has_hourly_data": bool(chart_labels),
-        "daily_labels": json.dumps(daily_labels),
-        "daily_success": json.dumps(daily_success),
-        "daily_failure": json.dumps(daily_failure),
-        "has_daily_data": bool(daily_labels),
-        # Tables
-        "top_tasks": top_tasks,
-        "slowest_tasks": slowest_tasks,
-        "recent_failures": recent_failures,
-        "failure_by_task": failure_by_task,
-        "error_groups": error_groups,
-        "retry_tasks": retry_tasks,
-        "total_retries_24h": total_retries_24h,
-        "queue_summary": queue_summary,
-        # Queue depth chart
-        "queue_depth_labels": json.dumps(queue_depth_labels),
-        "queue_depth_queued": json.dumps(queue_depth_queued),
-        "queue_depth_completed": json.dumps(queue_depth_completed),
-        "has_queue_depth_data": bool(queue_depth_labels),
-        # Stale / Schedule
-        "stale_tasks": stale_tasks,
-        "schedule_timeline": schedule_timeline,
-        "schedule_execution_count": schedule_execution_count,
-        "timeline_hours": timeline_hours,
-        "current_hour": timezone.localtime(now).hour,
-        "updated_at": now,
-        "display_timezone": timezone.get_current_timezone_name(),
-        # Periodic health
         "periodic_on_schedule": periodic_on_schedule,
         "periodic_missed": periodic_missed,
         "periodic_never_run": periodic_never_run,
-        # Infrastructure
+        "stale_tasks": stale_tasks,
+        "attention_items": attention_items,
+        "flow_labels": json.dumps(flow_labels),
+        "flow_success": json.dumps(flow_success),
+        "flow_failure": json.dumps(flow_failure),
+        "flow_retries": json.dumps(flow_retries),
+        "flow_created": json.dumps(flow_created),
+        "has_flow_data": has_flow_data,
+        "flow_partial": flow_partial,
+        "error_groups": error_groups,
+        "recent_failures": recent_failures,
         "workers": workers,
         "active_tasks": active_tasks,
         "reserved_tasks": reserved_tasks,
         "long_running_multiplier": long_running_multiplier,
         "redis_info": redis_info,
+        "queue_summary": queue_summary,
+        "live_queues": live_queues,
+        "logs_all_url": logs_link(date_from=date_from),
+        "logs_success_url": logs_link(status="SUCCESS", date_from=date_from),
+        "logs_failure_url": logs_link(status="FAILURE", date_from=date_from),
+        "logs_retry_url": logs_link(status="RETRY", date_from=date_from),
+        "logs_task_base_url": logs_link(),
+        "updated_at": now,
+        "display_timezone": timezone.get_current_timezone_name(),
     })
     return render(request, "saladbar/dashboard.html", context)
 
@@ -837,11 +1023,36 @@ def task_list(request):
         task.latest_result = latest_results.get(task.task)
         task.run_history = run_histories.get(task.task, [])
 
+    # Today's schedule timeline now lives with periodic tasks.
+    now = timezone.now()
+    timeline_tasks = list(
+        PeriodicTask.objects.select_related("interval", "crontab", "solar", "clocked")
+        .order_by("name")
+    )
+    schedule_timeline = _parse_schedule_timeline(timeline_tasks, now)
+    timeline_by_hour = defaultdict(list)
+    for entry in schedule_timeline:
+        timeline_by_hour[entry["hour"]].append(entry)
+    timeline_hours = [
+        {
+            "hour": h,
+            "label": f"{h:02d}:00",
+            "tasks": timeline_by_hour.get(h, []),
+            "count": len(timeline_by_hour.get(h, [])),
+        }
+        for h in range(24)
+    ]
+
     return render(request, "saladbar/task_list.html", _ctx({
         "tasks": tasks,
         "filter_enabled": filter_enabled,
         "filter_search": filter_search,
         "filter_type": filter_type,
+        "schedule_timeline": schedule_timeline,
+        "schedule_execution_count": sum(entry.get("runs", 1) for entry in schedule_timeline),
+        "timeline_hours": timeline_hours,
+        "current_hour": timezone.localtime(now).hour,
+        "display_timezone": timezone.get_current_timezone_name(),
         **_pagination_context(request, page),
     }))
 
@@ -893,18 +1104,7 @@ def _render_task_detail(request, task):
 
     window = schedule_window(task, now)
     next_due = window.due if window else None
-    task_health = None
-    if window is not None:
-        stale_deadline = window.deadline(get_stale_multiplier())
-        on_schedule_deadline = window.deadline(get_on_schedule_multiplier())
-        if not task.last_run_at and now > on_schedule_deadline:
-            task_health = "never_run"
-        elif now > stale_deadline:
-            task_health = "stale"
-        elif now > on_schedule_deadline:
-            task_health = "missed"
-        else:
-            task_health = "on_schedule"
+    task_health = _task_schedule_status(task, window, now)
 
     return render(request, "saladbar/task_detail.html", _ctx({
         "task": task,
