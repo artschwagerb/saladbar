@@ -737,6 +737,85 @@ class DashboardScopeAndOperationsTests(TestCase):
         self.assertNotEqual(labels[0], labels[-1])
 
     @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_recent_failures_are_grouped_and_errors_normalized(self, mock_infra):
+        import json
+        result = json.dumps({
+            "exc_type": "requests.exceptions.SSLError",
+            "exc_message": ["handshake failed"],
+        })
+        for i in range(3):
+            TaskResult.objects.create(
+                task_id=f"ssl-{i}", task_name="app.fetch", status="FAILURE", result=result,
+            )
+        other = json.dumps({"exc_type": "ssl.SSLError", "exc_message": ["certificate expired"]})
+        TaskResult.objects.create(
+            task_id="ssl-4", task_name="app.fetch", status="FAILURE", result=other,
+        )
+        response = self.client.get("/saladbar/")
+        groups = response.context["error_groups"]
+        self.assertEqual(groups[0]["exception"], "SSLError")
+        self.assertEqual(groups[0]["count"], 4)
+        self.assertEqual(groups[0]["affected_tasks"], 1)
+        recent = response.context["recent_failure_groups"]
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0]["count"], 4)
+        self.assertContains(response, "× 4")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_queue_filter_scopes_dashboard_and_result_logs(self, mock_infra):
+        with override_settings(CELERY_TASK_ROUTES={"app.bulk.*": {"queue": "bulk"}}):
+            for i in range(2):
+                TaskResult.objects.create(
+                    task_id=f"bulk-{i}", task_name="app.bulk.job", status="SUCCESS",
+                )
+            TaskResult.objects.create(task_id="other", task_name="app.other", status="SUCCESS")
+            response = self.client.get("/saladbar/", {"queue": "bulk"})
+            self.assertEqual(response.context["total"], 2)
+            self.assertEqual([r["task_name"] for r in response.context["task_rows"]], ["app.bulk.job"])
+            logs = self.client.get("/saladbar/results/", {"queue": "bulk"})
+            self.assertEqual(len(logs.context["results"]), 2)
+            self.assertEqual(logs.context["filter_queue"], "bulk")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_worker_filter_scopes_results_and_running_tasks(self, mock_infra):
+        TaskResult.objects.create(
+            task_id="w1", task_name="app.job", status="SUCCESS", worker="celery@worker-a",
+        )
+        TaskResult.objects.create(
+            task_id="w2", task_name="app.job", status="SUCCESS", worker="celery@worker-b",
+        )
+        response = self.client.get("/saladbar/", {"worker": "worker-a"})
+        self.assertEqual(response.context["total"], 1)
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_task_presets_filter_rows(self, mock_infra):
+        now = timezone.now()
+        slow = TaskResult.objects.create(task_id="slow-1", task_name="app.slow", status="SUCCESS")
+        TaskResult.objects.filter(pk=slow.pk).update(
+            date_created=now - timedelta(seconds=120), date_done=now,
+        )
+        TaskResult.objects.create(
+            task_id="fail-1", task_name="app.failing", status="FAILURE", result="ValueError: bad",
+        )
+        TaskResult.objects.create(task_id="ok-1", task_name="app.ok", status="SUCCESS")
+        slow_rows = self.client.get("/saladbar/", {"preset": "slow"}).context["task_rows"]
+        self.assertEqual([r["task_name"] for r in slow_rows], ["app.slow"])
+        failing_rows = self.client.get("/saladbar/", {"preset": "failing"}).context["task_rows"]
+        self.assertEqual([r["task_name"] for r in failing_rows], ["app.failing"])
+        adhoc_rows = self.client.get("/saladbar/", {"preset": "adhoc"}).context["task_rows"]
+        self.assertEqual(len(adhoc_rows), 3)
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
+    def test_flow_peaks_and_accessible_table_rendered(self, mock_infra):
+        TaskResult.objects.create(task_id="f-1", task_name="app.job", status="SUCCESS")
+        TaskResult.objects.create(task_id="f-2", task_name="app.job", status="FAILURE")
+        response = self.client.get("/saladbar/")
+        self.assertIsNotNone(response.context["flow_peak_failure"])
+        self.assertTrue(response.context["flow_table_rows"])
+        self.assertContains(response, "View chart data as table")
+        self.assertContains(response, "Prior period:")
+
+    @patch("saladbar.views._get_infra_cached", return_value=([], {"connected": False}))
     def test_schedule_timeline_lives_on_periodic_tasks_page(self, mock_infra):
         crontab = CrontabSchedule.objects.create(minute="*/5", hour="*")
         PeriodicTask.objects.create(name="Frequent", task="app.frequent", crontab=crontab)
